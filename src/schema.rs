@@ -3,6 +3,7 @@
 //! bounds injected so Draft 2020-12 validators match Rust Serde deserialization exactly (P1-13).
 
 use crate::cli_m3::{BlameReport, ExplainSliceReport, PatchReceipt, PatchSpec, SimulateReport};
+#[cfg(feature = "demos")]
 use crate::eval_harness::EvalBenchReport;
 use crate::ir::Program;
 use crate::syntax::{CheckReport, SyntaxDiagnostic};
@@ -174,6 +175,7 @@ fn cli_schemas() -> BTreeMap<&'static str, Value> {
     m.insert("mneme.verify.v1", bounded_schema::<VerificationReport>());
     m.insert("mneme.simulate.v1", bounded_schema::<SimulateReport>());
     m.insert("mneme.blame.v1", bounded_schema::<BlameReport>());
+    #[cfg(feature = "demos")]
     m.insert("mneme.eval_bench.v1", bounded_schema::<EvalBenchReport>());
     m
 }

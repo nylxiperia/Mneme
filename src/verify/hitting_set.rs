@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 /// True iff every element of sorted slice `small` appears in sorted slice `large`.
+#[cfg(feature = "symbolic-l4")]
 pub(crate) fn is_subset(small: &[usize], large: &[usize]) -> bool {
     small.iter().all(|x| large.binary_search(x).is_ok())
 }

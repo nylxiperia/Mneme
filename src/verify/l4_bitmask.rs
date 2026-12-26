@@ -289,42 +289,54 @@ pub(super) fn check_l4_epistemic(
 
     // Dual-engine L4 routing (M3):
     // - N <= 16: microsecond bitmask exact enumerator (also honors explicit `max_exact_worlds` truncation!)
-    // - 17 <= N <= 256: pure-Rust `oxidd 0.13` symbolic BCDD + CEGAR Implicit Hitting Set (handles up to 2^256 worlds!)
-    // - N > 256: honest `UnknownDomain -> PIN`.
+    // - 17 <= N <= 256: pure-Rust `oxidd 0.13` symbolic BCDD + CEGAR Implicit Hitting Set (when `symbolic-l4` feature enabled)
+    // - N > 256 (or `symbolic-l4` disabled): honest `UnknownDomain -> PIN`.
     if ctx.item_keys.len() > MAX_EXACT_ITEMS {
-        return match crate::symbolic_l4::check_l4_symbolic(
-            old_prog,
-            new_prog,
-            &effective_vow.future_commitments,
-            ctx,
-            new_has_valid_query,
-            old_has_valid_query,
-            crate::symbolic_l4::DEFAULT_MAX_BDD_NODES,
-        ) {
-            crate::symbolic_l4::SymbolicL4Outcome::SufficientExact {
-                worlds_checked_display,
-            } => L4Outcome::SufficientExact {
-                worlds_checked: worlds_checked_display,
-            },
-            crate::symbolic_l4::SymbolicL4Outcome::MigrateWithPreFetch {
-                plan,
-                is_minimal,
-                worlds_checked_display,
-            } => L4Outcome::MigrateWithPreFetch {
-                plan,
-                is_minimal,
-                worlds_checked: worlds_checked_display,
-            },
-            crate::symbolic_l4::SymbolicL4Outcome::CollisionUnresolvable { witness } => {
-                L4Outcome::CollisionUnresolvable { witness }
-            }
-            crate::symbolic_l4::SymbolicL4Outcome::Inconsistent { reason } => {
-                L4Outcome::InconsistentContext { reason }
-            }
-            crate::symbolic_l4::SymbolicL4Outcome::BudgetExceeded { reason } => {
-                L4Outcome::UnknownDomain { reason }
-            }
-        };
+        #[cfg(feature = "symbolic-l4")]
+        {
+            return match crate::symbolic_l4::check_l4_symbolic(
+                old_prog,
+                new_prog,
+                &effective_vow.future_commitments,
+                ctx,
+                new_has_valid_query,
+                old_has_valid_query,
+                crate::symbolic_l4::DEFAULT_MAX_BDD_NODES,
+            ) {
+                crate::symbolic_l4::SymbolicL4Outcome::SufficientExact {
+                    worlds_checked_display,
+                } => L4Outcome::SufficientExact {
+                    worlds_checked: worlds_checked_display,
+                },
+                crate::symbolic_l4::SymbolicL4Outcome::MigrateWithPreFetch {
+                    plan,
+                    is_minimal,
+                    worlds_checked_display,
+                } => L4Outcome::MigrateWithPreFetch {
+                    plan,
+                    is_minimal,
+                    worlds_checked: worlds_checked_display,
+                },
+                crate::symbolic_l4::SymbolicL4Outcome::CollisionUnresolvable { witness } => {
+                    L4Outcome::CollisionUnresolvable { witness }
+                }
+                crate::symbolic_l4::SymbolicL4Outcome::Inconsistent { reason } => {
+                    L4Outcome::InconsistentContext { reason }
+                }
+                crate::symbolic_l4::SymbolicL4Outcome::BudgetExceeded { reason } => {
+                    L4Outcome::UnknownDomain { reason }
+                }
+            };
+        }
+        #[cfg(not(feature = "symbolic-l4"))]
+        {
+            return L4Outcome::UnknownDomain {
+                reason: format!(
+                    "L4_SYMBOLIC_DISABLED: {} items exceeds exact bitmask cap ({MAX_EXACT_ITEMS}) and `symbolic-l4` feature is disabled -> PIN",
+                    ctx.item_keys.len()
+                ),
+            };
+        }
     }
 
     let enum_res = enumerate_candidate_worlds(ctx, new_prog);

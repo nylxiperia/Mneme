@@ -79,6 +79,24 @@ pub enum BlobError {
     PinnedByObligations(Vec<String>),
 }
 
+impl std::fmt::Display for BlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlobError::Io(m) => write!(f, "blob I/O error: {m}"),
+            BlobError::InvalidHash(m) => write!(f, "invalid blob hash: {m}"),
+            BlobError::NotFound(h) => write!(f, "blob not found: {h}"),
+            BlobError::IntegrityMismatch { expected, actual } => {
+                write!(f, "blob integrity mismatch: expected {expected}, got {actual}")
+            }
+            BlobError::PinnedByObligations(ops) => {
+                write!(f, "blob pinned by {} obligation(s)", ops.len())
+            }
+        }
+    }
+}
+
+impl std::error::Error for BlobError {}
+
 /// Strictly validates canonical 64-char lowercase hex BLAKE3 digest (prevents path traversal!).
 pub fn validate_blake3_hex(hash: &str) -> Result<(), BlobError> {
     if hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -184,7 +202,6 @@ pub enum BlobStore {
     },
     Dir {
         root: PathBuf,
-        pins: BTreeMap<String, BTreeSet<String>>,
     },
 }
 
@@ -201,8 +218,8 @@ impl BlobStore {
         fs::create_dir_all(&root).map_err(|e| BlobError::Io(e.to_string()))?;
         ensure_dir_safe(&root)?;
         let _guard = acquire_dir_lock(&root)?;
-        let pins = load_pins_file(&root)?;
-        Ok(BlobStore::Dir { root, pins })
+        let _ = load_pins_file(&root)?;
+        Ok(BlobStore::Dir { root })
     }
 
     pub fn put(
@@ -216,12 +233,16 @@ impl BlobStore {
             BlobStore::Memory { data, .. } => {
                 data.entry(hash.clone()).or_insert_with(|| bytes.to_vec());
             }
-            BlobStore::Dir { root, .. } => {
+            BlobStore::Dir { root } => {
                 let _guard = acquire_dir_lock(root)?;
                 let p = root.join(format!("{hash}.blob"));
                 ensure_not_symlink(&p)?;
-                if fs::symlink_metadata(&p).is_err() {
-                    atomic_write_safe(root, &p, bytes, &hash)?;
+                match fs::symlink_metadata(&p) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        atomic_write_safe(root, &p, bytes, &hash)?;
+                    }
+                    Err(e) => return Err(BlobError::Io(e.to_string())),
                 }
             }
         }
@@ -250,12 +271,16 @@ impl BlobStore {
                     .or_default()
                     .insert(op_key.to_string());
             }
-            BlobStore::Dir { root, pins } => {
+            BlobStore::Dir { root } => {
                 let _guard = acquire_dir_lock(root)?;
                 let p = root.join(format!("{hash}.blob"));
                 ensure_not_symlink(&p)?;
-                if fs::symlink_metadata(&p).is_err() {
-                    atomic_write_safe(root, &p, bytes, &hash)?;
+                match fs::symlink_metadata(&p) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        atomic_write_safe(root, &p, bytes, &hash)?;
+                    }
+                    Err(e) => return Err(BlobError::Io(e.to_string())),
                 }
                 let mut disk_pins = load_pins_file(root)?;
                 disk_pins
@@ -265,7 +290,6 @@ impl BlobStore {
                 let raw = serde_json::to_vec_pretty(&disk_pins)
                     .map_err(|e| BlobError::Io(e.to_string()))?;
                 atomic_write_safe(root, &root.join("pins.json"), &raw, "pins.json")?;
-                *pins = disk_pins;
             }
         }
         Ok(BlobRef {
@@ -299,11 +323,16 @@ impl BlobStore {
                 .get(&bref.blake3)
                 .cloned()
                 .ok_or_else(|| BlobError::NotFound(bref.blake3.clone()))?,
-            BlobStore::Dir { root, .. } => {
+            BlobStore::Dir { root } => {
                 ensure_dir_safe(root)?;
                 let p = root.join(format!("{}.blob", bref.blake3));
-                let meta = fs::symlink_metadata(&p)
-                    .map_err(|_| BlobError::NotFound(bref.blake3.clone()))?;
+                let meta = match fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(BlobError::NotFound(bref.blake3.clone()));
+                    }
+                    Err(e) => return Err(BlobError::Io(e.to_string())),
+                };
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(BlobError::InvalidHash(
                         "refusing to follow symlink or non-file blob".to_string(),
@@ -334,11 +363,16 @@ impl BlobStore {
                     .insert(op_key.to_string());
                 Ok(())
             }
-            BlobStore::Dir { root, pins } => {
+            BlobStore::Dir { root } => {
                 let _guard = acquire_dir_lock(root)?;
                 let blob_path = root.join(format!("{blob_hash}.blob"));
-                let meta = fs::symlink_metadata(&blob_path)
-                    .map_err(|_| BlobError::NotFound(blob_hash.to_string()))?;
+                let meta = match fs::symlink_metadata(&blob_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(BlobError::NotFound(blob_hash.to_string()));
+                    }
+                    Err(e) => return Err(BlobError::Io(e.to_string())),
+                };
                 if meta.file_type().is_symlink() || !meta.is_file() {
                     return Err(BlobError::InvalidHash(
                         "refusing to pin symlink or non-file blob".to_string(),
@@ -352,7 +386,6 @@ impl BlobStore {
                 let raw = serde_json::to_vec_pretty(&disk_pins)
                     .map_err(|e| BlobError::Io(e.to_string()))?;
                 atomic_write_safe(root, &root.join("pins.json"), &raw, "pins.json")?;
-                *pins = disk_pins;
                 Ok(())
             }
         }
@@ -370,7 +403,7 @@ impl BlobStore {
                 }
                 Ok(())
             }
-            BlobStore::Dir { root, pins } => {
+            BlobStore::Dir { root } => {
                 let _guard = acquire_dir_lock(root)?;
                 let mut disk_pins = load_pins_file(root)?;
                 if let Some(set) = disk_pins.get_mut(blob_hash) {
@@ -382,7 +415,6 @@ impl BlobStore {
                 let raw = serde_json::to_vec_pretty(&disk_pins)
                     .map_err(|e| BlobError::Io(e.to_string()))?;
                 atomic_write_safe(root, &root.join("pins.json"), &raw, "pins.json")?;
-                *pins = disk_pins;
                 Ok(())
             }
         }
@@ -401,13 +433,12 @@ impl BlobStore {
                 }
                 Ok(data.remove(blob_hash).is_some())
             }
-            BlobStore::Dir { root, pins } => {
+            BlobStore::Dir { root } => {
                 // Reload authoritative pins.json under lock BEFORE deleting so another instance's
                 // concurrent pin is NEVER bypassed (closes P0-9!).
                 let _guard = acquire_dir_lock(root)?;
                 let disk_pins = load_pins_file(root)?;
-                *pins = disk_pins;
-                if let Some(holders) = pins.get(blob_hash)
+                if let Some(holders) = disk_pins.get(blob_hash)
                     && !holders.is_empty()
                 {
                     return Err(BlobError::PinnedByObligations(
@@ -425,7 +456,8 @@ impl BlobStore {
                         fs::remove_file(&p).map_err(|e| BlobError::Io(e.to_string()))?;
                         Ok(true)
                     }
-                    Err(_) => Ok(false),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(BlobError::Io(e.to_string())),
                 }
             }
         }

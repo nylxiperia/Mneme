@@ -5,12 +5,24 @@ edition = "2024"
 description = "Mneme: Durable Interaction, Epistemic Fulfillment Conservation & Verifiable Live Evolution for AI Agents"
 license = "MIT"
 
+[features]
+default = ["symbolic-l4", "worker-process", "lsp", "demos"]
+symbolic-l4 = ["dep:oxidd"]
+worker-process = ["dep:process-wrap"]
+lsp = ["dep:lsp-server"]
+demos = []
+
+[[bin]]
+name = "mneme"
+path = "src/main.rs"
+required-features = ["symbolic-l4", "worker-process", "lsp", "demos"]
+
 [dependencies]
 blake3 = "1.8"
 lexopt = "0.3"
-lsp-server = "0.10"
-oxidd = { version = "0.13", default-features = false, features = ["manager-index", "bcdd", "apply-cache-direct-mapped"] }
-process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "process-group", "kill-on-drop"] }
+lsp-server = { version = "0.10", optional = true }
+oxidd = { version = "0.13", default-features = false, features = ["manager-index", "bcdd", "apply-cache-direct-mapped"], optional = true }
+process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "process-group", "kill-on-drop"], optional = true }
 rowan = "0.17"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache", "backup"] }
 schemars = "1.2"

@@ -904,7 +904,3 @@ fn run_zombie_fencing_check(
     Ok(())
 }
 
-// =========================================================================
-// L4: Epistemic Fulfillment Conservation & Budgeted Branch-and-Bound Hitting Set
-// =========================================================================
-

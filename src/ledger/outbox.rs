@@ -266,46 +266,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Backwards-compatible summary check (delegated to by legacy callers; Worker uses `verify_outbox_attempt_full`).
-    pub fn verify_outbox_attempt(
-        &self,
-        instance_id: &str,
-        attempt_id: &AttemptId,
-        op_id: &OperationId,
-        expected_epoch: u64,
-    ) -> Result<(), LedgerError> {
-        let row: Option<(String, i64, String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT op_key, fencing_epoch, status, receipt_kind FROM outbox WHERE attempt_id = ?1 AND instance_id = ?2",
-                params![attempt_id.0, instance_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let (recorded_op_key, recorded_epoch, recorded_status, recorded_receipt_kind) =
-            row.ok_or_else(|| LedgerError::UnknownAttempt(attempt_id.0.clone()))?;
-        let attempted_op_key = op_id.canonical_key();
-        if recorded_op_key != attempted_op_key {
-            return Err(LedgerError::InvalidTransition(format!(
-                "OUTBOX_OP_MISMATCH: attempt `{}` belongs to `{recorded_op_key}`, not `{attempted_op_key}`",
-                attempt_id.0
-            )));
-        }
-        if recorded_epoch as u64 != expected_epoch {
-            return Err(LedgerError::FencingRejected {
-                emitter_epoch: expected_epoch,
-                current_epoch: recorded_epoch as u64,
-            });
-        }
-        if recorded_status != "DISPATCHED" || recorded_receipt_kind.is_some() {
-            return Err(LedgerError::InvalidTransition(format!(
-                "OUTBOX_TERMINAL_ATTEMPT: attempt `{}` already finalized (status={recorded_status}, receipt={recorded_receipt_kind:?})",
-                attempt_id.0
-            )));
-        }
-        Ok(())
-    }
-
     /// Ingest an external receipt for a previously issued `attempt_id` using a monotonic state reducer.
     /// Verifies `emitter_epoch == outbox.fencing_epoch` (closes P0-8!).
     pub fn ingest_attempt_receipt(

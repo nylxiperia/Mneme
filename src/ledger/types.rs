@@ -355,6 +355,37 @@ pub enum LedgerError {
     SnapshotConflict(String),
 }
 
+impl std::fmt::Display for LedgerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LedgerError::Sql(m) => write!(f, "SQL error: {m}"),
+            LedgerError::Serialization(m) => write!(f, "serialization error: {m}"),
+            LedgerError::NotFound(m) => write!(f, "not found: {m}"),
+            LedgerError::AlreadyExists(m) => write!(f, "already exists: {m}"),
+            LedgerError::FencingRejected {
+                emitter_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "fencing rejected: emitter epoch {emitter_epoch} != current epoch {current_epoch}"
+            ),
+            LedgerError::InputDigestMismatch {
+                op_key,
+                recorded_digest,
+                attempted_digest,
+            } => write!(
+                f,
+                "input digest mismatch on `{op_key}`: recorded={recorded_digest}, attempted={attempted_digest}"
+            ),
+            LedgerError::UnknownAttempt(id) => write!(f, "unknown attempt `{id}`"),
+            LedgerError::InvalidTransition(m) => write!(f, "invalid transition: {m}"),
+            LedgerError::SnapshotConflict(m) => write!(f, "snapshot conflict: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for LedgerError {}
+
 pub(crate) fn checked_sql_i64(field: &str, v: u64) -> Result<i64, LedgerError> {
     i64::try_from(v).map_err(|_| {
         LedgerError::InvalidTransition(format!(

@@ -436,16 +436,6 @@ impl Ledger {
         self.create_instance_full(instance_id, artifact_id, "", &FrozenVow::empty(), timestamp_ms)
     }
 
-    pub fn create_instance_with_vow(
-        &mut self,
-        instance_id: &str,
-        artifact_id: &ArtifactId,
-        initial_vow: &FrozenVow,
-        timestamp_ms: u64,
-    ) -> Result<InstanceRow, LedgerError> {
-        self.create_instance_full(instance_id, artifact_id, "", initial_vow, timestamp_ms)
-    }
-
     pub fn create_instance_for_program(
         &mut self,
         instance_id: &str,
@@ -705,11 +695,6 @@ impl Ledger {
             conn: mem,
             ledger_id: fresh_id,
         })
-    }
-
-    pub fn clone_instance_to_memory(&mut self, instance_id: &str) -> Result<Ledger, LedgerError> {
-        let bundle = self.capture_verification_snapshot(instance_id)?;
-        Self::clone_from_snapshot_bundle(&bundle)
     }
 
     pub fn list_obligations(&self, instance_id: &str) -> Result<Vec<ObligationRecord>, LedgerError> {
