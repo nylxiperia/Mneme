@@ -355,3 +355,77 @@ fn wave0_p0_cli_readonly_commands_never_create_missing_db_and_reject_partial_epi
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave1_val_layout_compact_and_dense_n32_symbolic_l4_succeeds() {
+    // Verify boxed OperationId keeps Val compact (<= 32 bytes vs previous 80 bytes!)
+    assert!(
+        std::mem::size_of::<Val>() <= 32,
+        "Val size regressed: {} bytes (expected <= 32)",
+        std::mem::size_of::<Val>()
+    );
+
+    // Dense N=32, k=16 CancelAnyItem: previously blew MAX_CEGAR_ROUNDS=256 at N>=24!
+    let items: Vec<String> = (1..=32).map(|i| format!("item_{i:02}")).collect();
+    let old_p = build_checkout_program(
+        "dense32-v1",
+        100,
+        true,
+        false,
+        true,
+        false,
+        Some(safe_late_refund_handler(false)),
+        None,
+        vec![FutureCommitment::CancelAnyItem {
+            item_keys: items.clone(),
+            charge_effect: charge_eff(),
+            refund_effect: refund_eff(),
+        }],
+        BTreeSet::new(),
+    );
+    let new_p = build_checkout_program(
+        "dense32-v2",
+        100,
+        true,
+        false,
+        false,
+        false,
+        Some(safe_late_refund_handler(false)),
+        None,
+        vec![FutureCommitment::CancelAnyItem {
+            item_keys: items.clone(),
+            charge_effect: charge_eff(),
+            refund_effect: refund_eff(),
+        }],
+        items.iter().cloned().collect(),
+    );
+    let ctx = EpistemicContext {
+        target_effect: charge_eff(),
+        query_effect: query_eff(),
+        item_keys: items,
+        exact_committed_count: Some(16),
+        ledger_item_facts: BTreeMap::new(),
+        max_exact_worlds: 65_536,
+    };
+    let out = mneme::symbolic_l4::check_l4_symbolic(
+        &old_p,
+        &new_p,
+        &old_p.frozen_vow.future_commitments,
+        &ctx,
+        false,
+        true,
+        mneme::symbolic_l4::DEFAULT_MAX_BDD_NODES,
+    );
+    match out {
+        mneme::symbolic_l4::SymbolicL4Outcome::MigrateWithPreFetch {
+            plan,
+            is_minimal,
+            worlds_checked_display,
+        } => {
+            assert_eq!(plan.len(), 31, "exact-k dense N=32 minimal prefetch is N-1=31");
+            assert!(is_minimal);
+            assert_eq!(worlds_checked_display, "601080390"); // C(32, 16) = 601,080,390
+        }
+        other => panic!("expected MigrateWithPreFetch(31, minimal), got {other:?}"),
+    }
+}

@@ -117,6 +117,12 @@ impl SimWorld {
         self.fencing_barriers.push((self.next_seq, min_valid_epoch));
     }
 
+    /// Rehydrate external world dedup cache and committed state directly from an in-memory
+    /// `SnapshotBundle` (zero SQL queries or JSON deserializations!).
+    pub fn rehydrate_worst_case_from_bundle(&mut self, bundle: &crate::ledger::SnapshotBundle) {
+        self.rehydrate_worst_case_slices(&bundle.obligations, &bundle.outbox, &bundle.events);
+    }
+
     /// Rehydrate external world dedup cache and committed state from an instance's ledger & outbox
     /// assuming previously dispatched Unknown attempts committed externally (worst-case crash window!).
     pub fn rehydrate_worst_case_from_ledger(
@@ -127,8 +133,18 @@ impl SimWorld {
         let obls = ledger.list_obligations(instance_id)?;
         let outbox = ledger.list_outbox(instance_id)?;
         let events = ledger.list_events(instance_id)?;
+        self.rehydrate_worst_case_slices(&obls, &outbox, &events);
+        Ok(())
+    }
+
+    fn rehydrate_worst_case_slices(
+        &mut self,
+        obls: &[crate::ledger::ObligationRecord],
+        outbox: &[crate::ledger::OutboxRow],
+        events: &[crate::ledger::JournalEvent],
+    ) {
         let mut recorded_entity_key_by_op: BTreeMap<String, String> = BTreeMap::new();
-        for ev in &events {
+        for ev in events {
             if ev.event_type == JournalEventType::CancelRequested
                 && let Some(k) = ev.payload.as_str()
             {
@@ -148,7 +164,7 @@ impl SimWorld {
                 recorded_entity_key_by_op.insert(op.canonical_key(), entity);
             }
         }
-        for ob in &obls {
+        for ob in obls {
             let op_key = ob.operation_id.canonical_key();
             // Match `execute_external_write`'s exact entity key (`input.order_id` fallback `business_key`; closes P0!)
             let entity = recorded_entity_key_by_op
@@ -178,7 +194,7 @@ impl SimWorld {
                 }
             }
         }
-        for row in &outbox {
+        for row in outbox {
             if let Some(ref dkey) = row.dedup_key {
                 let exp = row.dedup_expires_ms.unwrap_or(u64::MAX);
                 self.dedup_cache
@@ -189,7 +205,6 @@ impl SimWorld {
                     ));
             }
         }
-        Ok(())
     }
 
     /// Execute an external write against the true external world, honoring real dedup TTL expiration.

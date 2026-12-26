@@ -680,6 +680,33 @@ impl Ledger {
         Ok(cloned)
     }
 
+    /// Fast raw-page clone of an already-built in-memory template `Ledger` via SQLite `Backup`
+    /// (skips DDL, SQL INSERTs, and JSON serialization per L3 DST scenario; assigns fresh `ledger_id`!).
+    pub(crate) fn clone_in_memory_via_backup(&self) -> Result<Ledger, LedgerError> {
+        let mut mem = Connection::open_in_memory()?;
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut mem)?;
+            backup.run_to_completion(256, Duration::from_millis(0), None)?;
+        }
+        mem.pragma_update(None, "foreign_keys", "ON")?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = LEDGER_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fresh_id = blake3::hash(format!("clone:{}:{nanos}:{seq}", std::process::id()).as_bytes())
+            .to_hex()
+            .to_string();
+        mem.execute(
+            "UPDATE ledger_meta SET value = ?1 WHERE key = 'ledger_id'",
+            params![fresh_id],
+        )?;
+        Ok(Ledger {
+            conn: mem,
+            ledger_id: fresh_id,
+        })
+    }
+
     pub fn clone_instance_to_memory(&mut self, instance_id: &str) -> Result<Ledger, LedgerError> {
         let bundle = self.capture_verification_snapshot(instance_id)?;
         Self::clone_from_snapshot_bundle(&bundle)

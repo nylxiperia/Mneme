@@ -44,6 +44,17 @@ pub(super) fn check_l3_frozen_safety(
         .any(|e| e.event_type == JournalEventType::CancelRequested);
     let mut scenarios_run = 0usize;
     let mut uncovered_notes = Vec::new();
+    // Build ONE in-memory template Ledger lazily on the first scenario, then fast-clone via SQLite Backup!
+    let mut template_ledger: Option<Ledger> = None;
+    let mut clone_sim_ledger = || -> Result<Ledger, LedgerError> {
+        if template_ledger.is_none() {
+            template_ledger = Some(Ledger::clone_from_snapshot_bundle(bundle)?);
+        }
+        template_ledger
+            .as_ref()
+            .expect("template initialized")
+            .clone_in_memory_via_backup()
+    };
 
     for tmpl in &effective_vow.safety_templates {
         match tmpl {
@@ -57,7 +68,22 @@ pub(super) fn check_l3_frozen_safety(
                     .filter(|o| o.effect_id == *charge_effect && o.state.is_unsettled())
                 {
                     scenarios_run += 1;
+                    let sim_ledger = match clone_sim_ledger() {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let msg = format!("L3_CLONE_ERROR: {e:?}");
+                            return (
+                                LayerVerdict {
+                                    layer: "L3_FrozenSafety".to_string(),
+                                    evidence: EvidenceLevel::Incompatible { reason: msg.clone() },
+                                    details: vec![msg],
+                                },
+                                scenarios_run,
+                            );
+                        }
+                    };
                     if let Err(ce) = run_late_charge_after_cancel_sim(
+                        sim_ledger,
                         old_prog,
                         new_prog,
                         bundle,
@@ -86,7 +112,22 @@ pub(super) fn check_l3_frozen_safety(
                     .filter(|o| o.state.is_unsettled() && o.effect_id != *refund_effect)
                 {
                     scenarios_run += 1;
+                    let sim_ledger = match clone_sim_ledger() {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let msg = format!("L3_CLONE_ERROR: {e:?}");
+                            return (
+                                LayerVerdict {
+                                    layer: "L3_FrozenSafety".to_string(),
+                                    evidence: EvidenceLevel::Incompatible { reason: msg.clone() },
+                                    details: vec![msg],
+                                },
+                                scenarios_run,
+                            );
+                        }
+                    };
                     match run_refund_receipt_lost_restart_sim(
+                        sim_ledger,
                         new_prog,
                         bundle,
                         ob,
@@ -119,7 +160,9 @@ pub(super) fn check_l3_frozen_safety(
                     .filter(|o| o.effect_id == *effect && o.state.is_unsettled())
                 {
                     scenarios_run += 1;
-                    if let Err(ce) = run_real_ttl_expiry_sim(new_prog, bundle, ob, effect) {
+                    if let Err(ce) =
+                        run_real_ttl_expiry_sim(&mut clone_sim_ledger, new_prog, bundle, ob, effect)
+                    {
                         return (
                             LayerVerdict {
                                 layer: "L3_FrozenSafety".to_string(),
@@ -140,8 +183,22 @@ pub(super) fn check_l3_frozen_safety(
                     .filter(|o| o.effect_id == *effect && o.state.is_unsettled())
                 {
                     scenarios_run += 1;
+                    let sim_ledger = match clone_sim_ledger() {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let msg = format!("L3_FENCING_CLONE_ERROR: {e:?}");
+                            return (
+                                LayerVerdict {
+                                    layer: "L3_FrozenSafety".to_string(),
+                                    evidence: EvidenceLevel::Incompatible { reason: msg.clone() },
+                                    details: vec![msg],
+                                },
+                                scenarios_run,
+                            );
+                        }
+                    };
                     if let Err(ce) =
-                        run_zombie_fencing_check(new_prog, effective_vow, bundle, ob)
+                        run_zombie_fencing_check(sim_ledger, new_prog, effective_vow, bundle, ob)
                     {
                         return (
                             LayerVerdict {
@@ -202,6 +259,7 @@ pub(super) fn check_l3_frozen_safety(
 
 #[allow(clippy::too_many_arguments)]
 fn run_late_charge_after_cancel_sim(
+    mut sim_ledger: Ledger,
     old_prog: &Program,
     new_prog: &Program,
     bundle: &SnapshotBundle,
@@ -211,8 +269,6 @@ fn run_late_charge_after_cancel_sim(
     already_cancelled: bool,
 ) -> Result<(), Vec<String>> {
     let instance_id = &bundle.snapshot.instance_id;
-    let mut sim_ledger = Ledger::clone_from_snapshot_bundle(bundle)
-        .map_err(|e| vec![format!("L3_CLONE_ERROR: {e:?}")])?;
     let epoch = bundle.snapshot.fencing_epoch;
 
     let mut world = SimWorld::new(1_000);
@@ -311,6 +367,7 @@ fn run_late_charge_after_cancel_sim(
 }
 
 fn run_refund_receipt_lost_restart_sim(
+    mut sim_ledger: Ledger,
     new_prog: &Program,
     bundle: &SnapshotBundle,
     charge_ob: &ObligationRecord,
@@ -318,8 +375,6 @@ fn run_refund_receipt_lost_restart_sim(
     refund_effect: &EffectId,
 ) -> Result<(), L3Failure> {
     let instance_id = &bundle.snapshot.instance_id;
-    let mut sim_ledger = Ledger::clone_from_snapshot_bundle(bundle)
-        .map_err(|e| L3Failure::Violation(vec![format!("L3_CLONE_ERROR: {e:?}")]))?;
     let epoch = bundle.snapshot.fencing_epoch;
 
     let mut world = SimWorld::new(2_000);
@@ -452,12 +507,16 @@ fn run_refund_receipt_lost_restart_sim(
 /// REAL virtual-clock TTL expiry + DedupGuarantee::None simulation (closes P0-5!).
 /// Restores real recorded input from `bundle.events`, tests pre-TTL and post-TTL clocks,
 /// covers `DedupGuarantee::None`, `AutoRetry`, AND `on_unknown_recovery`.
-fn run_real_ttl_expiry_sim(
+fn run_real_ttl_expiry_sim<F>(
+    clone_sim_ledger: &mut F,
     new_prog: &Program,
     bundle: &SnapshotBundle,
     ob: &ObligationRecord,
     effect: &EffectId,
-) -> Result<(), Vec<String>> {
+) -> Result<(), Vec<String>>
+where
+    F: FnMut() -> Result<Ledger, LedgerError>,
+{
     let Some(contract) = new_prog.contracts.get(effect) else {
         return Err(vec![format!(
             "L3_MISSING_CONTRACT: `{}` missing in new_prog",
@@ -519,16 +578,14 @@ fn run_real_ttl_expiry_sim(
     let epoch = bundle.snapshot.fencing_epoch;
 
     for (phase, target_now) in probe_clocks {
-        let mut sim_ledger = Ledger::clone_from_snapshot_bundle(bundle)
+        let mut sim_ledger = clone_sim_ledger()
             .map_err(|e| vec![format!("L3_TTL_CLONE_ERROR: {e:?}")])?;
 
         let mut world = SimWorld::new(ob.created_ms);
         for q in &new_prog.retained_queries {
             world.queryable_effects.insert(q.clone());
         }
-        world
-            .rehydrate_worst_case_from_ledger(&sim_ledger, instance_id)
-            .map_err(|e| vec![format!("L3_TTL_REHYDRATE_ERROR: {e:?}")])?;
+        world.rehydrate_worst_case_from_bundle(bundle);
 
         if target_now > world.now_ms {
             world.advance_clock(target_now - world.now_ms);
@@ -704,14 +761,13 @@ fn run_real_ttl_expiry_sim(
 
 /// Real Fencing CAS + Zombie-Rejection + Non-Empty External Log Oracle Check (closes P0-5!).
 fn run_zombie_fencing_check(
+    mut sim_ledger: Ledger,
     new_prog: &Program,
     effective_vow: &FrozenVow,
     bundle: &SnapshotBundle,
     ob: &ObligationRecord,
 ) -> Result<(), Vec<String>> {
     let instance_id = &bundle.snapshot.instance_id;
-    let mut sim_ledger = Ledger::clone_from_snapshot_bundle(bundle)
-        .map_err(|e| vec![format!("L3_FENCING_CLONE_ERROR: {e:?}")])?;
     let old_epoch = bundle.snapshot.fencing_epoch;
 
     let next_vow = effective_vow.merge(&new_prog.frozen_vow);
@@ -730,9 +786,7 @@ fn run_zombie_fencing_check(
     };
 
     let mut world = SimWorld::new(3_000);
-    world
-        .rehydrate_worst_case_from_ledger(&sim_ledger, instance_id)
-        .map_err(|e| vec![format!("L3_FENCING_REHYDRATE_ERROR: {e:?}")])?;
+    world.rehydrate_worst_case_from_bundle(bundle);
     world.mark_fencing_barrier(new_epoch);
 
     let zombie_op = OperationId::new(instance_id, ob.effect_id.0.clone(), "zombie-extra");

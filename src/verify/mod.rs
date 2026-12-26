@@ -3,6 +3,7 @@
 //! - `l3_dst`: SnapshotBundle-cloned DST fault-injection safety checks
 //! - `l4_bitmask`: L4 exact bitmask enumerator + dual-engine routing to `symbolic_l4`
 
+pub(crate) mod hitting_set;
 mod l3_dst;
 mod l4_bitmask;
 mod types;

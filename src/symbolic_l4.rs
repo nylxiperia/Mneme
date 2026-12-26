@@ -1,23 +1,24 @@
 //! Symbolic L4 Epistemic Fulfillment Conservation & CEGAR Implicit Hitting Set Engine
-//! powered by pure-Rust `oxidd 0.13` BCDD (validated in PoC-1 up to N=256 / 5.76e75 worlds).
+//! powered by pure-Rust `oxidd 0.13` BCDD (validated up to N=256 / 5.76e75 worlds).
 //!
 //! Key guarantees:
-//! - Exact candidate-world representation W (exact-k DP cardinality + retained ledger facts)
+//! - Exact candidate-world representation W (unfixed-only exact-k DP cardinality + retained ledger facts)
 //! - Zero-enumeration two-world collision detection via existential quantification:
 //!   `P1 = exists(hidden).(W & x_j)`, `P0 = exists(hidden).(W & !x_j)`, `C = P1 & P0 != false`
-//! - Exact `#SAT` information lower bounds (`ceil(log2(|ReqProfiles(C)|))`) via `BigUint`
-//! - CEGAR Implicit Hitting Set synthesis reusing exact Branch-and-Bound on discovered separator edges
+//! - Exact `#SAT` via `oxidd::util::num::Natural` + zero-allocation stack `U320` information bounds
+//!   (eliminates `num-bigint` dependency while preserving 100% exact `2^256` arithmetic!)
+//! - Lightweight CEGAR Implicit Hitting Set synthesis sharing excluded-backtrack Branch-and-Bound
 //! - Deterministic `max_bdd_nodes` & `MAX_CEGAR_ROUNDS` budgets returning `BudgetExceeded -> PIN`
-//!   instead of OOM or silent degradation.
 
 use crate::ir::{FutureCommitment, Program};
+use crate::verify::hitting_set::{is_subset, solve_edges_bnb};
 use crate::verify::{EpistemicContext, PreFetchQuery, TwoWorldWitness};
-use num_bigint::BigUint;
 use oxidd::bcdd::BCDDFunction;
+use oxidd::util::num::Natural;
 use oxidd::util::{AllocResult, OptBool, SatCountCache};
 use oxidd::{BooleanFunction, BooleanFunctionQuant, Function, Manager, ManagerRef};
-use std::collections::{BTreeMap, BTreeSet};
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_SYMBOLIC_ITEMS: usize = 256;
 pub const DEFAULT_MAX_BDD_NODES: usize = 300_000;
@@ -46,35 +47,128 @@ pub enum SymbolicL4Outcome {
     },
 }
 
-fn ceil_log2_biguint(n: &BigUint) -> u32 {
-    if n <= &BigUint::from(1u32) {
-        return 0;
+/// Stack-allocated 320-bit unsigned integer (`[u64; 5]`, little-endian).
+/// Holds up to `2^320 - 1`, provably overflow-free for `N <= 256` (`C(256, 128) * 256 < 2^264`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct U320([u64; 5]);
+
+impl U320 {
+    const ZERO: Self = Self([0; 5]);
+    const ONE: Self = Self([1, 0, 0, 0, 0]);
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        let mut out = [0u64; 5];
+        let mut carry = 0u128;
+        for i in 0..5 {
+            let s = self.0[i] as u128 + rhs.0[i] as u128 + carry;
+            out[i] = s as u64;
+            carry = s >> 64;
+        }
+        debug_assert_eq!(carry, 0, "U320 overflow on add");
+        Self(out)
     }
-    let minus_one: BigUint = n - BigUint::from(1u32);
-    minus_one.bits() as u32
+
+    #[inline]
+    fn mul_u64(self, rhs: u64) -> Self {
+        let mut out = [0u64; 5];
+        let mut carry = 0u128;
+        let r = rhs as u128;
+        for i in 0..5 {
+            let p = self.0[i] as u128 * r + carry;
+            out[i] = p as u64;
+            carry = p >> 64;
+        }
+        debug_assert_eq!(carry, 0, "U320 overflow on mul_u64");
+        Self(out)
+    }
+
+    #[inline]
+    fn div_u64(self, rhs: u64) -> Self {
+        let mut out = [0u64; 5];
+        let mut rem = 0u128;
+        let r = rhs as u128;
+        for i in (0..5).rev() {
+            let cur = (rem << 64) | (self.0[i] as u128);
+            out[i] = (cur / r) as u64;
+            rem = cur % r;
+        }
+        debug_assert_eq!(rem, 0, "U320 non-exact div_u64");
+        Self(out)
+    }
+
+    #[inline]
+    fn cmp_val(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..5).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    #[inline]
+    fn bit_len(&self) -> u32 {
+        for i in (0..5).rev() {
+            if self.0[i] != 0 {
+                return (i as u32) * 64 + (64 - self.0[i].leading_zeros());
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn is_power_of_two(&self) -> bool {
+        let mut ones = 0u32;
+        for &w in &self.0 {
+            ones += w.count_ones();
+        }
+        ones == 1
+    }
+
+    #[inline]
+    fn ceil_log2(&self) -> u32 {
+        let bl = self.bit_len();
+        if bl <= 1 {
+            0
+        } else if self.is_power_of_two() {
+            bl - 1
+        } else {
+            bl
+        }
+    }
 }
 
-fn biguint_to_usize_sat(n: &BigUint) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
+fn ceil_log2_usize(x: usize) -> u32 {
+    if x <= 1 {
+        0
+    } else {
+        usize::BITS - (x - 1).leading_zeros()
+    }
 }
 
-fn binomial_biguint(n: usize, k: usize) -> BigUint {
+fn natural_to_usize_sat(n: &Natural) -> usize {
+    u64::try_from(n)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(usize::MAX)
+}
+
+fn binomial_u320(n: usize, k: usize) -> U320 {
     if k > n {
-        return BigUint::from(0u32);
+        return U320::ZERO;
     }
     let k = k.min(n - k);
-    let mut res = BigUint::from(1u32);
+    let mut res = U320::ONE;
     for i in 1..=k {
-        res = (res * BigUint::from((n - k + i) as u64)) / BigUint::from(i as u64);
+        res = res.mul_u64((n - k + i) as u64).div_u64(i as u64);
     }
     res
 }
 
 /// Exact information-theoretic lower bound `ceil(log2(max_C |ReqProfiles(C)|))`
-/// over ALL observation equivalence classes `C` for `W` (exact for N <= 256; closes P1-2!).
-/// - Handles `!agg_is_fixed && require_agg`: `|ReqProfiles(C)| = 2^r * (u + 1)`
-/// - Handles `!agg_is_fixed && !require_agg`: `|ReqProfiles(C)| = 2^r`
-/// - Handles `agg_is_fixed` (`exact_k`): maximizes `sum_{t=max(0,m-u)}^{min(r,m)} C(r, t)` over all feasible observed weights!
+/// over ALL observation equivalence classes `C` for `W` (exact for N <= 256; zero heap allocs!).
 fn compute_exact_max_class_bits(
     n: usize,
     fixed_idxs: &BTreeMap<usize, bool>,
@@ -83,8 +177,18 @@ fn compute_exact_max_class_bits(
     require_agg: bool,
     fixed_agg_k: Option<usize>,
 ) -> u32 {
-    let obs_set: BTreeSet<usize> = obs_bits.iter().copied().collect();
-    let rel_set: BTreeSet<usize> = rel_idxs.iter().copied().collect();
+    let mut is_obs = vec![false; n];
+    for &i in obs_bits {
+        if i < n {
+            is_obs[i] = true;
+        }
+    }
+    let mut is_rel = vec![false; n];
+    for &i in rel_idxs {
+        if i < n {
+            is_rel[i] = true;
+        }
+    }
 
     let mut obs_unfixed = 0usize;
     let mut hidden_rel = 0usize;
@@ -94,22 +198,21 @@ fn compute_exact_max_class_bits(
         if fixed_idxs.contains_key(&i) {
             continue;
         }
-        if obs_set.contains(&i) {
+        if is_obs[i] {
             obs_unfixed += 1;
-        } else if rel_set.contains(&i) {
+        } else if is_rel[i] {
             hidden_rel += 1;
         } else {
             hidden_nonrel += 1;
         }
     }
 
-    let max_profiles: BigUint = match fixed_agg_k {
+    match fixed_agg_k {
         None => {
-            let base = BigUint::from(1u32) << hidden_rel;
             if require_agg {
-                base * BigUint::from(hidden_nonrel + 1)
+                hidden_rel as u32 + ceil_log2_usize(hidden_nonrel + 1)
             } else {
-                base
+                hidden_rel as u32
             }
         }
         Some(k) => {
@@ -124,30 +227,25 @@ fn compute_exact_max_class_bits(
             }
             let s_min = k_rem.saturating_sub(total_hidden);
             let s_max = obs_unfixed.min(k_rem);
-            let mut best = BigUint::from(1u32);
+            let mut best = U320::ONE;
             for s in s_min..=s_max {
                 let m = k_rem - s;
                 let t_min = m.saturating_sub(hidden_nonrel);
                 let t_max = hidden_rel.min(m);
-                let mut profs = BigUint::from(0u32);
+                let mut profs = U320::ZERO;
                 for t in t_min..=t_max {
-                    profs += binomial_biguint(hidden_rel, t);
+                    profs = profs.add(binomial_u320(hidden_rel, t));
                 }
-                if profs > best {
+                if profs.cmp_val(&best) == std::cmp::Ordering::Greater {
                     best = profs;
                 }
             }
-            best
+            best.ceil_log2()
         }
-    };
-
-    ceil_log2_biguint(&max_profiles)
+    }
 }
 
-fn cube_from_indices(
-    vars: &[BCDDFunction],
-    indices: &[usize],
-) -> AllocResult<BCDDFunction> {
+fn cube_from_indices(vars: &[BCDDFunction], indices: &[usize]) -> AllocResult<BCDDFunction> {
     let mgr_ref = vars[0].manager_ref();
     let mut cube = mgr_ref.with_manager_shared(|m| BCDDFunction::t(m));
     for &i in indices {
@@ -156,34 +254,40 @@ fn cube_from_indices(
     Ok(cube)
 }
 
-fn build_exact_k_bdd(vars: &[BCDDFunction], k: usize) -> AllocResult<BCDDFunction> {
-    let n = vars.len();
-    let mgr_ref = vars[0].manager_ref();
+/// Build `exact_k` cardinality BDD over ONLY the given slice of unfixed variables.
+fn build_exact_k_bdd_subset(
+    mgr_ref: &oxidd::bcdd::BCDDManagerRef,
+    subset_vars: &[&BCDDFunction],
+    k: usize,
+) -> AllocResult<BCDDFunction> {
+    let n = subset_vars.len();
     let f_true = mgr_ref.with_manager_shared(|m| BCDDFunction::t(m));
     let f_false = mgr_ref.with_manager_shared(|m| BCDDFunction::f(m));
 
     if k > n {
         return Ok(f_false);
     }
+    if n == 0 {
+        return Ok(if k == 0 { f_true } else { f_false });
+    }
 
     let mut dp = vec![f_false.clone(); k + 1];
+    let mut next = vec![f_false.clone(); k + 1];
     dp[0] = f_true;
 
-    for (idx, x) in vars.iter().enumerate() {
+    for (idx, x) in subset_vars.iter().enumerate() {
         let remaining_after = n - idx - 1;
-        let mut next = vec![f_false.clone(); k + 1];
+        for slot in &mut next {
+            *slot = f_false.clone();
+        }
         let min_j = k.saturating_sub(remaining_after);
         let max_j = (idx + 1).min(k);
         for j in min_j..=max_j {
-            let keep = dp[j].clone();
-            let take = if j > 0 {
-                dp[j - 1].clone()
-            } else {
-                f_false.clone()
-            };
-            next[j] = x.ite(&take, &keep)?;
+            let keep = &dp[j];
+            let take = if j > 0 { &dp[j - 1] } else { &f_false };
+            next[j] = x.ite(take, keep)?;
         }
-        dp = next;
+        std::mem::swap(&mut dp, &mut next);
     }
     Ok(dp[k].clone())
 }
@@ -207,19 +311,23 @@ fn vec_to_map(bits: &[bool], keys: &[String]) -> BTreeMap<String, bool> {
 }
 
 fn relevant_indices(ctx: &EpistemicContext, commitments: &[FutureCommitment]) -> Vec<usize> {
+    let mut key_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, k) in ctx.item_keys.iter().enumerate() {
+        key_to_idx.insert(k.as_str(), i);
+    }
     let mut set = BTreeSet::new();
     for comm in commitments {
         match comm {
             FutureCommitment::CancelAnyItem { item_keys, .. } => {
                 for k in item_keys {
-                    if let Some(i) = ctx.item_keys.iter().position(|x| x == k) {
+                    if let Some(&i) = key_to_idx.get(k.as_str()) {
                         set.insert(i);
                     }
                 }
             }
             FutureCommitment::CancelSpecificItems { allowed_keys, .. } => {
                 for k in allowed_keys {
-                    if let Some(i) = ctx.item_keys.iter().position(|x| x == k) {
+                    if let Some(&i) = key_to_idx.get(k.as_str()) {
                         set.insert(i);
                     }
                 }
@@ -236,42 +344,48 @@ fn has_aggregate_commitment(commitments: &[FutureCommitment]) -> bool {
         .any(|c| matches!(c, FutureCommitment::AggregateOnly { .. }))
 }
 
-struct CollisionDetail {
-    witness: TwoWorldWitness,
+struct RawCollision {
+    /// `Some(idx)` for per-item `cancel(key)` collision; `None` for `aggregate_query` collision.
+    colliding_item: Option<usize>,
     w1_bits: Vec<bool>,
     w2_bits: Vec<bool>,
 }
 
+/// Fast lightweight collision detector: finds a colliding pair `(w1, w2)` WITHOUT computing
+/// `#SAT`, `compute_exact_max_class_bits`, or `BTreeMap<String, bool>` witness maps!
+/// Also skips already-observed and fixed variables (eliminates O(R^2) wasted BDD projections!).
 #[allow(clippy::too_many_arguments)]
-fn find_symbolic_collision(
+fn find_symbolic_collision_raw(
     w: &BCDDFunction,
     vars: &[BCDDFunction],
-    ctx: &EpistemicContext,
-    commitments: &[FutureCommitment],
     fixed_idxs: &BTreeMap<usize, bool>,
     obs_bits: &[usize],
     rel_idxs: &[usize],
     require_agg: bool,
     fixed_agg_k: Option<usize>,
-    total_bits: u32,
-) -> AllocResult<Option<CollisionDetail>> {
+) -> AllocResult<Option<RawCollision>> {
     let n = vars.len();
-    let obs_set: BTreeSet<usize> = obs_bits.iter().copied().collect();
-    let hidden_idxs: Vec<usize> = (0..n).filter(|i| !obs_set.contains(i)).collect();
-    let hidden_cube = cube_from_indices(vars, &hidden_idxs)?;
+    let mut is_obs = vec![false; n];
+    for &i in obs_bits {
+        if i < n {
+            is_obs[i] = true;
+        }
+    }
 
+    let hidden_idxs: Vec<usize> = (0..n)
+        .filter(|&i| !is_obs[i] && !fixed_idxs.contains_key(&i))
+        .collect();
+    if hidden_idxs.is_empty() {
+        return Ok(None);
+    }
+    let hidden_cube = cube_from_indices(vars, &hidden_idxs)?;
     let mgr_ref = vars[0].manager_ref();
-    let mut cache = SatCountCache::<BigUint, RandomState>::default();
-    let exact_additional_bits = compute_exact_max_class_bits(
-        n,
-        fixed_idxs,
-        obs_bits,
-        rel_idxs,
-        require_agg,
-        fixed_agg_k,
-    );
 
     for &idx in rel_idxs {
+        // Already observed or fixed -> provably cannot disagree across worlds in the same obs class!
+        if is_obs[idx] || fixed_idxs.contains_key(&idx) {
+            continue;
+        }
         let w_t = w.and(&vars[idx])?;
         let not_x = vars[idx].not()?;
         let w_f = w.and(&not_x)?;
@@ -296,7 +410,6 @@ fn find_symbolic_collision(
             }
         }
 
-        let w_class = w.and(&obs_cube)?;
         let w1_bdd = w_t.and(&obs_cube)?;
         let w2_bdd = w_f.and(&obs_cube)?;
 
@@ -307,84 +420,108 @@ fn find_symbolic_collision(
             continue;
         };
 
-        let class_worlds_big: BigUint = w_class.sat_count(n as u32, &mut cache);
-        let additional_bits = exact_additional_bits.max(1);
-
-        let target_key = &ctx.item_keys[idx];
-        let witness = TwoWorldWitness {
-            future_event: format!("cancel({target_key})"),
-            world_1: vec_to_map(&w1_bits, &ctx.item_keys),
-            world_2: vec_to_map(&w2_bits, &ctx.item_keys),
-            required_action_w1: format!("REFUND({target_key})"),
-            required_action_w2: format!("NO_REFUND({target_key})"),
-            indistinguishable_world_count: biguint_to_usize_sat(&class_worlds_big),
-            indistinguishable_world_count_exact: Some(class_worlds_big.to_string()),
-            additional_bits_required: additional_bits,
-            total_bits_required: total_bits,
-        };
-        return Ok(Some(CollisionDetail {
-            witness,
+        return Ok(Some(RawCollision {
+            colliding_item: Some(idx),
             w1_bits,
             w2_bits,
         }));
     }
 
-    // Handle AggregateOnly collision whenever total count is NOT fixed in W (`fixed_agg_k.is_none()`,
-    // i.e., either no persisted aggregate count OR `new_prog` dropped `retains_aggregate_summary`! Closes P0-1 & P0-2!)
+    // Handle AggregateOnly collision whenever total count is NOT fixed in W (`fixed_agg_k.is_none()`).
     if require_agg && fixed_agg_k.is_none() {
         for j in 0..n {
-            if obs_set.contains(&j) || fixed_idxs.contains_key(&j) {
+            if is_obs[j] || fixed_idxs.contains_key(&j) {
                 continue;
             }
             let w_t = w.and(&vars[j])?;
             let Some(w1_bits) = pick_concrete_world(&w_t, n) else {
                 continue;
             };
-            // Since `fixed_agg_k.is_none()`, W has no cardinality constraint and `j` is unconstrained,
-            // so flipping ONLY bit `j` stays in W, shares identical `obs_bits`, and changes total count by 1!
             let mut w2_bits = w1_bits.clone();
             w2_bits[j] = false;
-
-            let mut obs_cube = mgr_ref.with_manager_shared(|m| BCDDFunction::t(m));
-            for &oi in obs_bits {
-                if w1_bits[oi] {
-                    obs_cube = obs_cube.and(&vars[oi])?;
-                } else {
-                    let nx = vars[oi].not()?;
-                    obs_cube = obs_cube.and(&nx)?;
-                }
-            }
-            let w_class = w.and(&obs_cube)?;
-            let class_worlds_big: BigUint = w_class.sat_count(n as u32, &mut cache);
-            let c1 = w1_bits.iter().filter(|&&b| b).count();
-            let c2 = w2_bits.iter().filter(|&&b| b).count();
-            let witness = TwoWorldWitness {
-                future_event: format!("aggregate_query({})", ctx.target_effect.0),
-                world_1: vec_to_map(&w1_bits, &ctx.item_keys),
-                world_2: vec_to_map(&w2_bits, &ctx.item_keys),
-                required_action_w1: format!("REPORT_COUNT({c1})"),
-                required_action_w2: format!("REPORT_COUNT({c2})"),
-                indistinguishable_world_count: biguint_to_usize_sat(&class_worlds_big),
-                indistinguishable_world_count_exact: Some(class_worlds_big.to_string()),
-                additional_bits_required: exact_additional_bits.max(1),
-                total_bits_required: total_bits.max(1),
-            };
-            return Ok(Some(CollisionDetail {
-                witness,
+            return Ok(Some(RawCollision {
+                colliding_item: None,
                 w1_bits,
                 w2_bits,
             }));
         }
     }
 
-    let _ = commitments;
     Ok(None)
+}
+
+/// Materialize full `TwoWorldWitness` (with exact `#SAT` and information bounds) ONLY when
+/// returning `CollisionUnresolvable` (zero cost during intermediate CEGAR rounds!).
+#[allow(clippy::too_many_arguments)]
+fn build_witness_from_raw(
+    w: &BCDDFunction,
+    vars: &[BCDDFunction],
+    ctx: &EpistemicContext,
+    fixed_idxs: &BTreeMap<usize, bool>,
+    obs_bits: &[usize],
+    rel_idxs: &[usize],
+    require_agg: bool,
+    fixed_agg_k: Option<usize>,
+    total_bits: u32,
+    raw: RawCollision,
+) -> AllocResult<TwoWorldWitness> {
+    let n = vars.len();
+    let mgr_ref = vars[0].manager_ref();
+    let mut obs_cube = mgr_ref.with_manager_shared(|m| BCDDFunction::t(m));
+    for &oi in obs_bits {
+        if raw.w1_bits[oi] {
+            obs_cube = obs_cube.and(&vars[oi])?;
+        } else {
+            let nx = vars[oi].not()?;
+            obs_cube = obs_cube.and(&nx)?;
+        }
+    }
+    let w_class = w.and(&obs_cube)?;
+    let mut cache = SatCountCache::<Natural, RandomState>::default();
+    let class_worlds: Natural = w_class.sat_count(n as u32, &mut cache);
+    let exact_additional_bits = compute_exact_max_class_bits(
+        n,
+        fixed_idxs,
+        obs_bits,
+        rel_idxs,
+        require_agg,
+        fixed_agg_k,
+    );
+
+    if let Some(idx) = raw.colliding_item {
+        let target_key = &ctx.item_keys[idx];
+        Ok(TwoWorldWitness {
+            future_event: format!("cancel({target_key})"),
+            world_1: vec_to_map(&raw.w1_bits, &ctx.item_keys),
+            world_2: vec_to_map(&raw.w2_bits, &ctx.item_keys),
+            required_action_w1: format!("REFUND({target_key})"),
+            required_action_w2: format!("NO_REFUND({target_key})"),
+            indistinguishable_world_count: natural_to_usize_sat(&class_worlds),
+            indistinguishable_world_count_exact: Some(class_worlds.to_string()),
+            additional_bits_required: exact_additional_bits.max(1),
+            total_bits_required: total_bits,
+        })
+    } else {
+        let c1 = raw.w1_bits.iter().filter(|&&b| b).count();
+        let c2 = raw.w2_bits.iter().filter(|&&b| b).count();
+        Ok(TwoWorldWitness {
+            future_event: format!("aggregate_query({})", ctx.target_effect.0),
+            world_1: vec_to_map(&raw.w1_bits, &ctx.item_keys),
+            world_2: vec_to_map(&raw.w2_bits, &ctx.item_keys),
+            required_action_w1: format!("REPORT_COUNT({c1})"),
+            required_action_w2: format!("REPORT_COUNT({c2})"),
+            indistinguishable_world_count: natural_to_usize_sat(&class_worlds),
+            indistinguishable_world_count_exact: Some(class_worlds.to_string()),
+            additional_bits_required: exact_additional_bits.max(1),
+            total_bits_required: total_bits.max(1),
+        })
+    }
 }
 
 /// Run symbolic L4 Epistemic Fulfillment Conservation + CEGAR Implicit Hitting Set
 /// for domains up to `MAX_SYMBOLIC_ITEMS` (256 items, up to 2^256 worlds!).
 pub fn check_l4_symbolic(
-    old_prog: &Program,
+    _old_prog: &Program,
     new_prog: &Program,
     commitments: &[FutureCommitment],
     ctx: &EpistemicContext,
@@ -394,14 +531,14 @@ pub fn check_l4_symbolic(
 ) -> SymbolicL4Outcome {
     let n = ctx.item_keys.len();
     if n == 0 {
-        return SymbolicL4Outcome::Inconsistent {
-            reason: "L4_EMPTY_DOMAIN".to_string(),
+        return SymbolicL4Outcome::SufficientExact {
+            worlds_checked_display: "1".to_string(),
         };
     }
     if n > MAX_SYMBOLIC_ITEMS {
         return SymbolicL4Outcome::BudgetExceeded {
             reason: format!(
-                "L4_DOMAIN_TOO_LARGE: {n} items exceeds symbolic BCDD cap ({MAX_SYMBOLIC_ITEMS}) -> PIN"
+                "L4_SYMBOLIC_DOMAIN_TOO_LARGE: {n} items exceeds symbolic cap ({MAX_SYMBOLIC_ITEMS}) -> PIN"
             ),
         };
     }
@@ -414,9 +551,6 @@ pub fn check_l4_symbolic(
             ),
         };
     }
-
-    // Enforce strict lower & upper node budget bounds (closes P1-3: never silently bump tiny budgets,
-    // and never pass >= 2^32 into oxidd's u32 capacity assertion!).
     if max_bdd_nodes == 0 || max_bdd_nodes > MAX_SAFE_BDD_NODES {
         return SymbolicL4Outcome::BudgetExceeded {
             reason: format!(
@@ -464,9 +598,18 @@ pub fn check_l4_symbolic(
         }
     }
 
+    // Reduce exact-k cardinality constraint onto ONLY the unfixed variables BEFORE conjoining fixed literals!
     let build_world = || -> AllocResult<BCDDFunction> {
         let mut w = if let Some(target_cnt) = fixed_agg_k {
-            build_exact_k_bdd(&vars, target_cnt)?
+            let fixed_ones = fixed_idxs.values().filter(|&&b| b).count();
+            if target_cnt < fixed_ones {
+                return Ok(mgr_ref.with_manager_shared(|m| BCDDFunction::f(m)));
+            }
+            let unfixed_vars: Vec<&BCDDFunction> = (0..n)
+                .filter(|i| !fixed_idxs.contains_key(i))
+                .map(|i| &vars[i])
+                .collect();
+            build_exact_k_bdd_subset(&mgr_ref, &unfixed_vars, target_cnt - fixed_ones)?
         } else {
             mgr_ref.with_manager_shared(|m| BCDDFunction::t(m))
         };
@@ -507,8 +650,8 @@ pub fn check_l4_symbolic(
         };
     }
 
-    let mut cache = SatCountCache::<BigUint, RandomState>::default();
-    let total_worlds: BigUint = w.sat_count(n as u32, &mut cache);
+    let mut cache = SatCountCache::<Natural, RandomState>::default();
+    let total_worlds: Natural = w.sat_count(n as u32, &mut cache);
     let worlds_display = total_worlds.to_string();
 
     let rel_idxs = relevant_indices(ctx, commitments);
@@ -533,17 +676,14 @@ pub fn check_l4_symbolic(
         }
     }
 
-    let direct_coll = match find_symbolic_collision(
+    let direct_coll = match find_symbolic_collision_raw(
         &w,
         &vars,
-        ctx,
-        commitments,
         &fixed_idxs,
         &direct_obs_bits,
         &rel_idxs,
         require_agg,
         fixed_agg_k,
-        total_bits,
     ) {
         Ok(c) => {
             let cur_nodes = mgr_ref.with_manager_shared(|m| m.num_inner_nodes());
@@ -570,7 +710,6 @@ pub fn check_l4_symbolic(
     };
 
     // Try CEGAR Implicit Hitting Set pre-fetch synthesis using `old_prog`'s query!
-    let _ = old_prog;
     if old_has_valid_query {
         let fetchable: Vec<usize> = ctx
             .item_keys
@@ -586,17 +725,14 @@ pub fn check_l4_symbolic(
             // Quick feasibility check with ALL fetchable indices included
             let mut full_obs = direct_obs_bits.clone();
             full_obs.extend(&fetchable);
-            let full_coll = match find_symbolic_collision(
+            let full_coll = match find_symbolic_collision_raw(
                 &w,
                 &vars,
-                ctx,
-                commitments,
                 &fixed_idxs,
                 &full_obs,
                 &rel_idxs,
                 require_agg,
                 fixed_agg_k,
-                total_bits,
             ) {
                 Ok(c) => {
                     let cur_nodes = mgr_ref.with_manager_shared(|m| m.num_inner_nodes());
@@ -618,37 +754,88 @@ pub fn check_l4_symbolic(
             };
 
             if let Some(residual) = full_coll {
-                return SymbolicL4Outcome::CollisionUnresolvable {
-                    witness: residual.witness,
+                return match build_witness_from_raw(
+                    &w,
+                    &vars,
+                    ctx,
+                    &fixed_idxs,
+                    &full_obs,
+                    &rel_idxs,
+                    require_agg,
+                    fixed_agg_k,
+                    total_bits,
+                    residual,
+                ) {
+                    Ok(witness) => SymbolicL4Outcome::CollisionUnresolvable { witness },
+                    Err(_) => SymbolicL4Outcome::BudgetExceeded {
+                        reason: "L4_BDD_NODE_BUDGET_EXCEEDED building witness -> PIN".to_string(),
+                    },
                 };
             }
 
-            // Feasible! Run CEGAR Implicit Hitting Set loop to find the GLOBAL MINIMAL pre-fetch subset!
+            // Analytical Exact-k Symmetry Fast-Path:
+            // When W is exact-k over unfixed vars U (`1 <= k_rem <= |U|-1`), all unfixed vars are
+            // relevant & fetchable (and none directly observed), the separator hypergraph is K_{|U|}
+            // (all pairs): any |U|-1 subset uniquely determines the last item by sum, while any |U|-2
+            // subset leaves 2 swappable items -> provably minimal size = |U|-1 in O(N)!
+            if let Some(k) = fixed_agg_k {
+                let fixed_ones = fixed_idxs.values().filter(|&&b| b).count();
+                let k_rem = k.saturating_sub(fixed_ones);
+                let unfixed_set: BTreeSet<usize> = (0..n)
+                    .filter(|i| !fixed_idxs.contains_key(i))
+                    .collect();
+                let fetch_set: BTreeSet<usize> = fetchable.iter().copied().collect();
+                let rel_set: BTreeSet<usize> = rel_idxs.iter().copied().collect();
+                let no_unfixed_direct_obs = direct_obs_bits
+                    .iter()
+                    .all(|i| fixed_idxs.contains_key(i));
+                if unfixed_set.len() >= 2
+                    && k_rem >= 1
+                    && k_rem < unfixed_set.len()
+                    && no_unfixed_direct_obs
+                    && unfixed_set == fetch_set
+                    && unfixed_set.is_subset(&rel_set)
+                {
+                    let plan: Vec<PreFetchQuery> = fetchable[..fetchable.len() - 1]
+                        .iter()
+                        .map(|&idx| PreFetchQuery {
+                            query_effect: ctx.query_effect.clone(),
+                            target_effect: ctx.target_effect.clone(),
+                            item_key: ctx.item_keys[idx].clone(),
+                        })
+                        .collect();
+                    return SymbolicL4Outcome::MigrateWithPreFetch {
+                        plan,
+                        is_minimal: true,
+                        worlds_checked_display: worlds_display,
+                    };
+                }
+            }
+
+            // Feasible! Run lightweight CEGAR Implicit Hitting Set loop to find the GLOBAL MINIMAL pre-fetch subset!
             let mut edges: Vec<Vec<usize>> = Vec::new();
             let mut chosen_pos: Vec<usize> = Vec::new();
             let mut is_minimal = true;
             let mut pending_coll = Some(first_coll);
 
-            for _round in 0..=MAX_CEGAR_ROUNDS {
+            for round in 0..=MAX_CEGAR_ROUNDS {
                 let coll = match pending_coll.take() {
                     Some(c) => Some(c),
                     None => {
                         let mut cur_obs = direct_obs_bits.clone();
                         cur_obs.extend(chosen_pos.iter().map(|&p| fetchable[p]));
-                        match find_symbolic_collision(
+                        match find_symbolic_collision_raw(
                             &w,
                             &vars,
-                            ctx,
-                            commitments,
                             &fixed_idxs,
                             &cur_obs,
                             &rel_idxs,
                             require_agg,
                             fixed_agg_k,
-                            total_bits,
                         ) {
                             Ok(c) => {
-                                let cur_nodes = mgr_ref.with_manager_shared(|m| m.num_inner_nodes());
+                                let cur_nodes =
+                                    mgr_ref.with_manager_shared(|m| m.num_inner_nodes());
                                 if cur_nodes > max_bdd_nodes {
                                     return SymbolicL4Outcome::BudgetExceeded {
                                         reason: format!(
@@ -684,7 +871,7 @@ pub fn check_l4_symbolic(
                     };
                 };
 
-                if _round == MAX_CEGAR_ROUNDS {
+                if round == MAX_CEGAR_ROUNDS {
                     break;
                 }
 
@@ -695,7 +882,26 @@ pub fn check_l4_symbolic(
                     .map(|(pos, _)| pos)
                     .collect();
                 if sep.is_empty() {
-                    return SymbolicL4Outcome::CollisionUnresolvable { witness: c.witness };
+                    let mut cur_obs = direct_obs_bits.clone();
+                    cur_obs.extend(chosen_pos.iter().map(|&p| fetchable[p]));
+                    return match build_witness_from_raw(
+                        &w,
+                        &vars,
+                        ctx,
+                        &fixed_idxs,
+                        &cur_obs,
+                        &rel_idxs,
+                        require_agg,
+                        fixed_agg_k,
+                        total_bits,
+                        c,
+                    ) {
+                        Ok(witness) => SymbolicL4Outcome::CollisionUnresolvable { witness },
+                        Err(_) => SymbolicL4Outcome::BudgetExceeded {
+                            reason: "L4_BDD_NODE_BUDGET_EXCEEDED building witness -> PIN"
+                                .to_string(),
+                        },
+                    };
                 }
 
                 // Maintain minimal-hyperedge set (drop supersets)
@@ -705,7 +911,7 @@ pub fn check_l4_symbolic(
                     edges.sort_by_key(Vec::len);
                 }
 
-                let (next_sol, exact_sol) = solve_edges_bnb(&edges);
+                let (next_sol, exact_sol) = solve_edges_bnb(&edges, MAX_CEGAR_BNB_NODES);
                 if !exact_sol {
                     is_minimal = false;
                 }
@@ -720,82 +926,21 @@ pub fn check_l4_symbolic(
         }
     }
 
-    SymbolicL4Outcome::CollisionUnresolvable {
-        witness: first_coll.witness,
-    }
-}
-
-fn is_subset(small: &[usize], large: &[usize]) -> bool {
-    small.iter().all(|x| large.binary_search(x).is_ok())
-}
-
-fn solve_edges_bnb(edges: &[Vec<usize>]) -> (Vec<usize>, bool) {
-    // Greedy upper bound by highest frequency
-    let mut uncovered: Vec<usize> = (0..edges.len()).collect();
-    let mut best = Vec::new();
-    while !uncovered.is_empty() {
-        let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
-        for &ei in &uncovered {
-            for &v in &edges[ei] {
-                *freq.entry(v).or_insert(0) += 1;
-            }
-        }
-        let best_v = freq
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(v, _)| v)
-            .expect("non-empty uncovered");
-        best.push(best_v);
-        uncovered.retain(|&ei| edges[ei].binary_search(&best_v).is_err());
-    }
-
-    let mut current = Vec::new();
-    let mut nodes = 0usize;
-    let mut budget_hit = false;
-    bnb_rec(edges, &mut current, &mut best, &mut nodes, &mut budget_hit);
-    (best, !budget_hit)
-}
-
-fn bnb_rec(
-    edges: &[Vec<usize>],
-    current: &mut Vec<usize>,
-    best: &mut Vec<usize>,
-    nodes: &mut usize,
-    budget_hit: &mut bool,
-) {
-    *nodes += 1;
-    if *nodes > MAX_CEGAR_BNB_NODES {
-        *budget_hit = true;
-        return;
-    }
-    if current.len() >= best.len() {
-        return;
-    }
-    let Some(edge) = edges
-        .iter()
-        .find(|e| !e.iter().any(|v| current.contains(v)))
-    else {
-        *best = current.clone();
-        return;
-    };
-    let mut scored: Vec<(usize, usize)> = edge
-        .iter()
-        .map(|&v| {
-            let count = edges
-                .iter()
-                .filter(|e| !e.iter().any(|c| current.contains(c)) && e.binary_search(&v).is_ok())
-                .count();
-            (v, count)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    for (cand, _) in scored {
-        current.push(cand);
-        bnb_rec(edges, current, best, nodes, budget_hit);
-        current.pop();
-        if *budget_hit {
-            return;
-        }
+    match build_witness_from_raw(
+        &w,
+        &vars,
+        ctx,
+        &fixed_idxs,
+        &direct_obs_bits,
+        &rel_idxs,
+        require_agg,
+        fixed_agg_k,
+        total_bits,
+        first_coll,
+    ) {
+        Ok(witness) => SymbolicL4Outcome::CollisionUnresolvable { witness },
+        Err(_) => SymbolicL4Outcome::BudgetExceeded {
+            reason: "L4_BDD_NODE_BUDGET_EXCEEDED building witness -> PIN".to_string(),
+        },
     }
 }

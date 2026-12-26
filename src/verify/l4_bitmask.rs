@@ -47,20 +47,20 @@ pub enum HittingSetOutcome {
     BudgetExceeded,
 }
 
-/// World bitmask (safe up to 64 items; exact enumeration capped at MAX_EXACT_ITEMS = 20).
+/// World bitmask (safe up to 64 items; exact enumeration capped at `MAX_EXACT_ITEMS = 16`).
 type WorldMask = u64;
 
-/// Dynamic observation signature (zero 64-bit shift overflow).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Zero-allocation compact observation signature (`MAX_EXACT_ITEMS <= 16` fits in `u64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ObsSignature {
-    bits: Vec<bool>,
+    bits: u64,
     aggregate_count: Option<u32>,
 }
 
-/// Required future action profile including BOTH per-item cancel bits AND aggregate count (for `AggregateOnly`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Zero-allocation compact required future action profile (`MAX_EXACT_ITEMS <= 16` fits in `u64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ActionProfile {
-    item_bits: Vec<bool>,
+    item_bits: u64,
     aggregate_count: Option<u32>,
 }
 
@@ -401,6 +401,7 @@ pub(super) fn check_l4_epistemic(
     }
 
     let mut full_obs = direct_obs_bits.clone();
+    let mut full_obs_witness: Option<TwoWorldWitness> = None;
     if old_has_valid_query {
         let fetchable_indices: Vec<usize> = ctx
             .item_keys
@@ -414,15 +415,14 @@ pub(super) fn check_l4_epistemic(
 
         if !fetchable_indices.is_empty() {
             full_obs.extend(&fetchable_indices);
-            if find_first_collision(
+            full_obs_witness = find_first_collision(
                 &worlds,
                 ctx,
                 &effective_vow.future_commitments,
                 &full_obs,
                 new_prog.retains_aggregate_summary,
-            )
-            .is_none()
-            {
+            );
+            if full_obs_witness.is_none() {
                 match solve_minimal_prefetch_hitting_set(
                     &worlds,
                     ctx,
@@ -457,15 +457,9 @@ pub(super) fn check_l4_epistemic(
         }
     }
 
-    let residual_witness = find_first_collision(
-        &worlds,
-        ctx,
-        &effective_vow.future_commitments,
-        &full_obs,
-        new_prog.retains_aggregate_summary,
-    )
-    .or(direct_collision)
-    .expect("collision confirmed");
+    let residual_witness = full_obs_witness
+        .or(direct_collision)
+        .expect("collision confirmed");
 
     L4Outcome::CollisionUnresolvable {
         witness: residual_witness,
@@ -492,36 +486,42 @@ fn enumerate_candidate_worlds(ctx: &EpistemicContext, new_prog: &Program) -> Enu
         ));
     }
 
+    let mut fixed_mask = 0u64;
+    let mut fixed_vals = 0u64;
+    for (i, key) in ctx.item_keys.iter().enumerate() {
+        if new_prog.retained_evidence_keys.contains(key)
+            && let Some(&known) = ctx.ledger_item_facts.get(key)
+        {
+            fixed_mask |= 1u64 << i;
+            if known {
+                fixed_vals |= 1u64 << i;
+            }
+        }
+    }
+    let exact_cnt_filter = if new_prog.retains_aggregate_summary {
+        ctx.exact_committed_count
+    } else {
+        None
+    };
+
     let total_masks = 1u64 << n;
     let mut worlds = Vec::new();
     let mut truncated = false;
 
     for mask in 0..total_masks {
-        if new_prog.retains_aggregate_summary
-            && let Some(target_cnt) = ctx.exact_committed_count
+        if (mask & fixed_mask) != fixed_vals {
+            continue;
+        }
+        if let Some(target_cnt) = exact_cnt_filter
             && (mask.count_ones() as usize) != target_cnt
         {
             continue;
         }
-        let mut consistent = true;
-        for (i, key) in ctx.item_keys.iter().enumerate() {
-            if new_prog.retained_evidence_keys.contains(key)
-                && let Some(&known) = ctx.ledger_item_facts.get(key)
-            {
-                let bit = ((mask >> i) & 1) == 1;
-                if bit != known {
-                    consistent = false;
-                    break;
-                }
-            }
+        if worlds.len() == ctx.max_exact_worlds {
+            truncated = true;
+            break;
         }
-        if consistent {
-            if worlds.len() == ctx.max_exact_worlds {
-                truncated = true;
-                break;
-            }
-            worlds.push(mask);
-        }
+        worlds.push(mask);
     }
 
     if worlds.is_empty() {
@@ -537,15 +537,20 @@ fn enumerate_candidate_worlds(ctx: &EpistemicContext, new_prog: &Program) -> Enu
     }
 }
 
-fn obs_signature(world: WorldMask, obs_bits: &[usize], include_count: bool) -> ObsSignature {
-    let bits = obs_bits
-        .iter()
-        .map(|&bit_idx| ((world >> bit_idx) & 1) == 1)
-        .collect();
-    let aggregate_count = include_count.then(|| world.count_ones());
+#[inline]
+fn indices_to_mask(indices: &[usize]) -> u64 {
+    let mut m = 0u64;
+    for &i in indices {
+        m |= 1u64 << i;
+    }
+    m
+}
+
+#[inline]
+fn obs_signature(world: WorldMask, obs_mask: u64, include_count: bool) -> ObsSignature {
     ObsSignature {
-        bits,
-        aggregate_count,
+        bits: world & obs_mask,
+        aggregate_count: include_count.then(|| world.count_ones()),
     }
 }
 
@@ -582,19 +587,15 @@ fn relevant_commitment_indices(
     set.into_iter().collect()
 }
 
+#[inline]
 fn action_profile(
     world: WorldMask,
-    rel_idxs: &[usize],
+    rel_mask: u64,
     require_aggregate: bool,
 ) -> ActionProfile {
-    let item_bits = rel_idxs
-        .iter()
-        .map(|&i| ((world >> i) & 1) == 1)
-        .collect();
-    let aggregate_count = require_aggregate.then(|| world.count_ones());
     ActionProfile {
-        item_bits,
-        aggregate_count,
+        item_bits: world & rel_mask,
+        aggregate_count: require_aggregate.then(|| world.count_ones()),
     }
 }
 
@@ -615,37 +616,24 @@ fn find_first_collision(
 ) -> Option<TwoWorldWitness> {
     let include_count = retains_aggregate && ctx.exact_committed_count.is_some();
     let require_agg = has_aggregate_commitment(commitments);
+    let obs_mask = indices_to_mask(obs_bits);
+    let rel_idxs = relevant_commitment_indices(ctx, commitments);
+    let rel_mask = indices_to_mask(&rel_idxs);
+
     let mut classes: BTreeMap<ObsSignature, Vec<WorldMask>> = BTreeMap::new();
     for &w in worlds {
-        let sig = obs_signature(w, obs_bits, include_count);
+        let sig = obs_signature(w, obs_mask, include_count);
         classes.entry(sig).or_default().push(w);
     }
 
-    let rel_idxs = relevant_commitment_indices(ctx, commitments);
-    let mut global_profiles = BTreeSet::new();
-    for &w in worlds {
-        global_profiles.insert(action_profile(w, &rel_idxs, require_agg));
-    }
-    let total_bits = ceil_log2(global_profiles.len());
-
-    let mut max_class_profiles = 1usize;
-    for cw in classes.values() {
-        let mut profs = BTreeSet::new();
-        for &w in cw {
-            profs.insert(action_profile(w, &rel_idxs, require_agg));
-        }
-        if profs.len() > max_class_profiles {
-            max_class_profiles = profs.len();
-        }
-    }
-    let additional_bits = ceil_log2(max_class_profiles);
-
-    for class_worlds in classes.values() {
+    // Fast path: locate first colliding pair BEFORE computing global/per-class bit bounds
+    // so non-colliding calls skip all ActionProfile BTreeSet passes!
+    let mut found: Option<(&Vec<WorldMask>, Option<usize>, WorldMask, WorldMask)> = None;
+    'outer: for class_worlds in classes.values() {
         if class_worlds.len() < 2 {
             continue;
         }
         for &idx in &rel_idxs {
-            let target_key = &ctx.item_keys[idx];
             let mut w_true = None;
             let mut w_false = None;
             for &w in class_worlds {
@@ -657,41 +645,69 @@ fn find_first_collision(
                     w_false = Some(w);
                 }
                 if let (Some(w1), Some(w2)) = (w_true, w_false) {
-                    return Some(TwoWorldWitness {
-                        future_event: format!("cancel({target_key})"),
-                        world_1: mask_to_map(w1, &ctx.item_keys),
-                        world_2: mask_to_map(w2, &ctx.item_keys),
-                        required_action_w1: format!("REFUND({target_key})"),
-                        required_action_w2: format!("NO_REFUND({target_key})"),
-                        indistinguishable_world_count: class_worlds.len(),
-                        indistinguishable_world_count_exact: Some(class_worlds.len().to_string()),
-                        additional_bits_required: additional_bits,
-                        total_bits_required: total_bits,
-                    });
+                    found = Some((class_worlds, Some(idx), w1, w2));
+                    break 'outer;
                 }
             }
         }
-        // Handle AggregateOnly collision (two worlds in same obs class with different total counts!)
         if require_agg {
             let first = class_worlds[0];
             let c1 = first.count_ones();
             if let Some(&second) = class_worlds.iter().find(|&&w| w.count_ones() != c1) {
-                let c2 = second.count_ones();
-                return Some(TwoWorldWitness {
-                    future_event: format!("aggregate_query({})", ctx.target_effect.0),
-                    world_1: mask_to_map(first, &ctx.item_keys),
-                    world_2: mask_to_map(second, &ctx.item_keys),
-                    required_action_w1: format!("REPORT_COUNT({c1})"),
-                    required_action_w2: format!("REPORT_COUNT({c2})"),
-                    indistinguishable_world_count: class_worlds.len(),
-                    indistinguishable_world_count_exact: Some(class_worlds.len().to_string()),
-                    additional_bits_required: additional_bits,
-                    total_bits_required: total_bits,
-                });
+                found = Some((class_worlds, None, first, second));
+                break 'outer;
             }
         }
     }
-    None
+
+    let (class_worlds, colliding_idx, w1, w2) = found?;
+
+    let mut global_profiles = BTreeSet::new();
+    for &w in worlds {
+        global_profiles.insert(action_profile(w, rel_mask, require_agg));
+    }
+    let total_bits = ceil_log2(global_profiles.len());
+
+    let mut max_class_profiles = 1usize;
+    for cw in classes.values() {
+        let mut profs = BTreeSet::new();
+        for &w in cw {
+            profs.insert(action_profile(w, rel_mask, require_agg));
+        }
+        if profs.len() > max_class_profiles {
+            max_class_profiles = profs.len();
+        }
+    }
+    let additional_bits = ceil_log2(max_class_profiles);
+
+    if let Some(idx) = colliding_idx {
+        let target_key = &ctx.item_keys[idx];
+        Some(TwoWorldWitness {
+            future_event: format!("cancel({target_key})"),
+            world_1: mask_to_map(w1, &ctx.item_keys),
+            world_2: mask_to_map(w2, &ctx.item_keys),
+            required_action_w1: format!("REFUND({target_key})"),
+            required_action_w2: format!("NO_REFUND({target_key})"),
+            indistinguishable_world_count: class_worlds.len(),
+            indistinguishable_world_count_exact: Some(class_worlds.len().to_string()),
+            additional_bits_required: additional_bits,
+            total_bits_required: total_bits,
+        })
+    } else {
+        let c1 = w1.count_ones();
+        let c2 = w2.count_ones();
+        Some(TwoWorldWitness {
+            future_event: format!("aggregate_query({})", ctx.target_effect.0),
+            world_1: mask_to_map(w1, &ctx.item_keys),
+            world_2: mask_to_map(w2, &ctx.item_keys),
+            required_action_w1: format!("REPORT_COUNT({c1})"),
+            required_action_w2: format!("REPORT_COUNT({c2})"),
+            indistinguishable_world_count: class_worlds.len(),
+            indistinguishable_world_count_exact: Some(class_worlds.len().to_string()),
+            additional_bits_required: additional_bits,
+            total_bits_required: total_bits,
+        })
+    }
 }
 
 /// Budgeted Exact Branch-and-Bound Hitting-Set Solver for Minimal Pre-Fetch Subset (closes P1-6!).
@@ -707,23 +723,26 @@ pub fn solve_minimal_prefetch_hitting_set(
     let include_count = retains_aggregate && ctx.exact_committed_count.is_some();
     let require_agg = has_aggregate_commitment(commitments);
     let rel_idxs = relevant_commitment_indices(ctx, commitments);
+    let obs_mask = indices_to_mask(base_obs);
+    let rel_mask = indices_to_mask(&rel_idxs);
 
     let mut classes: BTreeMap<ObsSignature, Vec<WorldMask>> = BTreeMap::new();
     for &w in worlds {
         classes
-            .entry(obs_signature(w, base_obs, include_count))
+            .entry(obs_signature(w, obs_mask, include_count))
             .or_default()
             .push(w);
     }
 
-    let mut edge_set: BTreeSet<Vec<usize>> = BTreeSet::new();
+    // Use u64 bitmask hyperedges when candidates.len() <= 64 (zero heap Vec allocs in inner loop!)
+    let mut edge_masks: BTreeSet<u64> = BTreeSet::new();
     let mut pair_checks = 0usize;
 
     for cw in classes.values() {
         let mut by_profile: BTreeMap<ActionProfile, Vec<WorldMask>> = BTreeMap::new();
         for &w in cw {
             by_profile
-                .entry(action_profile(w, &rel_idxs, require_agg))
+                .entry(action_profile(w, rel_mask, require_agg))
                 .or_default()
                 .push(w);
         }
@@ -737,18 +756,18 @@ pub fn solve_minimal_prefetch_hitting_set(
                             return HittingSetOutcome::BudgetExceeded;
                         }
                         let diff = w1 ^ w2;
-                        let sep: Vec<usize> = candidates
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &cidx)| ((diff >> cidx) & 1) == 1)
-                            .map(|(pos, _)| pos)
-                            .collect();
-                        if sep.is_empty() {
+                        let mut sep_mask = 0u64;
+                        for (pos, &cidx) in candidates.iter().enumerate() {
+                            if ((diff >> cidx) & 1) == 1 {
+                                sep_mask |= 1u64 << pos;
+                            }
+                        }
+                        if sep_mask == 0 {
                             // P1-6 FIXED: Colliding pair has ZERO separating candidate -> strictly Unsolvable!
                             return HittingSetOutcome::Unsolvable;
                         }
-                        edge_set.insert(sep);
-                        if edge_set.len() > MAX_HITTING_EDGES {
+                        edge_masks.insert(sep_mask);
+                        if edge_masks.len() > MAX_HITTING_EDGES {
                             return HittingSetOutcome::BudgetExceeded;
                         }
                     }
@@ -757,111 +776,41 @@ pub fn solve_minimal_prefetch_hitting_set(
         }
     }
 
-    if edge_set.is_empty() {
+    if edge_masks.is_empty() {
         return HittingSetOutcome::Solved {
             chosen: Vec::new(),
             is_minimal: true,
         };
     }
 
-    let mut edges: Vec<Vec<usize>> = edge_set.into_iter().collect();
-    edges.sort_by_key(Vec::len);
-    let mut reduced: Vec<Vec<usize>> = Vec::new();
-    for e in edges {
-        if !reduced.iter().any(|small| is_subset(small, &e)) {
-            reduced.push(e);
+    // Subsumption reduction in 1 bitwise op: `(small & large) == small`
+    let mut sorted_masks: Vec<u64> = edge_masks.into_iter().collect();
+    sorted_masks.sort_by_key(|m| (m.count_ones(), *m));
+    let mut reduced_masks: Vec<u64> = Vec::new();
+    for m in sorted_masks {
+        if !reduced_masks.iter().any(|&small| (small & m) == small) {
+            reduced_masks.push(m);
         }
     }
 
-    let greedy_sol = greedy_frequency_hitting_set(&reduced);
-    let mut best = greedy_sol;
-    let mut current = Vec::new();
-    let mut nodes_visited = 0usize;
-    let mut budget_hit = false;
+    let reduced: Vec<Vec<usize>> = reduced_masks
+        .into_iter()
+        .map(|mut m| {
+            let mut v = Vec::with_capacity(m.count_ones() as usize);
+            while m != 0 {
+                let pos = m.trailing_zeros() as usize;
+                v.push(pos);
+                m &= m - 1;
+            }
+            v
+        })
+        .collect();
 
-    bnb_hitting_set(
-        &reduced,
-        &mut current,
-        &mut best,
-        &mut nodes_visited,
-        &mut budget_hit,
-    );
-
+    let (best, is_minimal) = crate::verify::hitting_set::solve_edges_bnb(&reduced, MAX_BNB_NODES);
     let chosen_indices = best.into_iter().map(|pos| candidates[pos]).collect();
     HittingSetOutcome::Solved {
         chosen: chosen_indices,
-        is_minimal: !budget_hit,
-    }
-}
-
-fn is_subset(small: &[usize], large: &[usize]) -> bool {
-    small.iter().all(|x| large.binary_search(x).is_ok())
-}
-
-fn greedy_frequency_hitting_set(edges: &[Vec<usize>]) -> Vec<usize> {
-    let mut uncovered: Vec<usize> = (0..edges.len()).collect();
-    let mut chosen = Vec::new();
-    while !uncovered.is_empty() {
-        let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
-        for &ei in &uncovered {
-            for &v in &edges[ei] {
-                *freq.entry(v).or_insert(0) += 1;
-            }
-        }
-        let best_v = freq
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-            .map(|(v, _)| v)
-            .expect("non-empty uncovered");
-        chosen.push(best_v);
-        uncovered.retain(|&ei| edges[ei].binary_search(&best_v).is_err());
-    }
-    chosen
-}
-
-fn bnb_hitting_set(
-    edges: &[Vec<usize>],
-    current: &mut Vec<usize>,
-    best: &mut Vec<usize>,
-    nodes_visited: &mut usize,
-    budget_hit: &mut bool,
-) {
-    *nodes_visited += 1;
-    if *nodes_visited > MAX_BNB_NODES {
-        *budget_hit = true;
-        return;
-    }
-    if current.len() >= best.len() {
-        return;
-    }
-
-    let next_edge = edges
-        .iter()
-        .find(|e| !e.iter().any(|v| current.contains(v)));
-    let Some(edge) = next_edge else {
-        *best = current.clone();
-        return;
-    };
-
-    let mut scored: Vec<(usize, usize)> = edge
-        .iter()
-        .map(|&v| {
-            let count = edges
-                .iter()
-                .filter(|e| !e.iter().any(|c| current.contains(c)) && e.binary_search(&v).is_ok())
-                .count();
-            (v, count)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    for (cand, _) in scored {
-        current.push(cand);
-        bnb_hitting_set(edges, current, best, nodes_visited, budget_hit);
-        current.pop();
-        if *budget_hit {
-            return;
-        }
+        is_minimal,
     }
 }
 

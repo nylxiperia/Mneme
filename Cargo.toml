@@ -9,7 +9,6 @@ license = "MIT"
 blake3 = "1.8"
 lexopt = "0.3"
 lsp-server = "0.10"
-num-bigint = "0.4"
 oxidd = { version = "0.13", default-features = false, features = ["manager-index", "bcdd", "apply-cache-direct-mapped"] }
 process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "process-group", "kill-on-drop"] }
 rowan = "0.17"
