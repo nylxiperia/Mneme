@@ -201,7 +201,8 @@ impl StdioWorkerClient {
                 if eof && buf.is_empty() {
                     return;
                 }
-                match String::from_utf8(buf.clone()) {
+                let line_bytes = std::mem::replace(&mut buf, Vec::with_capacity(4096));
+                match String::from_utf8(line_bytes) {
                     Ok(s) => {
                         if tx.send(Ok(s)).is_err() {
                             return;
@@ -237,12 +238,16 @@ impl StdioWorkerClient {
     }
 
     pub fn send(&mut self, msg: &WorkerMessage) -> Result<(), WorkerError> {
+        let line = serde_json::to_string(msg)
+            .map_err(|e| WorkerError::Protocol(format!("serialize msg: {e}")))?;
+        self.send_serialized(line)
+    }
+
+    fn send_serialized(&mut self, line: String) -> Result<(), WorkerError> {
         let tx = self
             .write_tx
             .as_ref()
             .ok_or_else(|| WorkerError::Io("worker stdin already closed".to_string()))?;
-        let line = serde_json::to_string(msg)
-            .map_err(|e| WorkerError::Protocol(format!("serialize msg: {e}")))?;
         // Consistent frame cap across Rust, Python, and TypeScript: total encoded bytes including `\n` (P1-10).
         if line.len() + 1 > MAX_NDJSON_LINE_BYTES {
             return Err(WorkerError::Protocol(format!(
@@ -377,11 +382,11 @@ impl StdioWorkerClient {
                 }
             };
 
-        // Pre-validate complete Invoke frame size BEFORE claiming the outbox attempt (closes P1-17!).
-        let encoded_len = serde_json::to_string(&invoke)
-            .map_err(|e| WorkerError::Protocol(format!("serialize msg: {e}")))?
-            .len()
-            + 1;
+        // Pre-serialize & validate complete Invoke frame size BEFORE claiming the outbox attempt (closes P1-17!),
+        // then reuse the exact serialized frame on send (zero duplicate JSON serialization!).
+        let encoded_invoke = serde_json::to_string(&invoke)
+            .map_err(|e| WorkerError::Protocol(format!("serialize msg: {e}")))?;
+        let encoded_len = encoded_invoke.len() + 1;
         if encoded_len > MAX_NDJSON_LINE_BYTES {
             return Err(WorkerError::Protocol(format!(
                 "NDJSON_LINE_TOO_LONG: outbound frame {encoded_len} bytes exceeds {MAX_NDJSON_LINE_BYTES} bytes"
@@ -401,7 +406,7 @@ impl StdioWorkerClient {
         )?;
 
         let deadline = Instant::now() + Duration::from_millis(req_deadline_ms.clamp(50, 60_000));
-        if let Err(send_err) = self.send(&invoke) {
+        if let Err(send_err) = self.send_serialized(encoded_invoke) {
             ledger.transition_obligation(
                 &req_instance_id,
                 req_epoch,
@@ -887,7 +892,7 @@ pub fn run_builtin_worker_stdio(opts: &BuiltinWorkerOpts) -> Result<(), WorkerEr
         if eof && line_buf.is_empty() {
             break;
         }
-        let line = String::from_utf8(line_buf.clone())
+        let line = std::str::from_utf8(&line_buf)
             .map_err(|e| WorkerError::Protocol(format!("non-UTF8 stdin line: {e}")))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {

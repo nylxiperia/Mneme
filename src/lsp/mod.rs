@@ -8,8 +8,8 @@ pub mod proto;
 use crate::ir::EffectId;
 use crate::ledger::Ledger;
 use crate::lsp::analysis::{
-    code_actions_filtered, compute_diagnostics, document_symbols, format_document, goto_definition,
-    hover_at_with_format, symbol_information,
+    CachedDocAnalysis, code_actions_cached, document_symbols_cached, format_document,
+    goto_definition_cached, hover_at_cached, symbol_information_cached,
 };
 use crate::lsp::proto::{
     CodeActionParams, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
@@ -24,10 +24,21 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
 struct OpenDoc {
     version: i32,
     text: String,
+    analysis: CachedDocAnalysis,
+}
+
+impl OpenDoc {
+    fn new(version: i32, text: String) -> Self {
+        let analysis = CachedDocAnalysis::build(&text);
+        Self {
+            version,
+            text,
+            analysis,
+        }
+    }
 }
 
 /// Run the synchronous Mneme LSP server over standard I/O.
@@ -109,10 +120,9 @@ fn handle_notification(
         "textDocument/didOpen" => {
             if let Ok(p) = serde_json::from_value::<DidOpenTextDocumentParams>(not.params) {
                 let uri = p.text_document.uri;
-                let text = p.text_document.text;
-                let version = p.text_document.version;
-                let diags = compute_diagnostics(&text);
-                docs.insert(uri.clone(), OpenDoc { version, text });
+                let doc = OpenDoc::new(p.text_document.version, p.text_document.text);
+                let diags = doc.analysis.diagnostics.clone();
+                docs.insert(uri.clone(), doc);
                 publish_diagnostics(connection, uri, diags)?;
             }
         }
@@ -131,14 +141,9 @@ fn handle_notification(
                     return Ok(());
                 }
                 if let Some(last) = p.content_changes.into_iter().last() {
-                    let diags = compute_diagnostics(&last.text);
-                    docs.insert(
-                        uri.clone(),
-                        OpenDoc {
-                            version: incoming_ver,
-                            text: last.text,
-                        },
-                    );
+                    let doc = OpenDoc::new(incoming_ver, last.text);
+                    let diags = doc.analysis.diagnostics.clone();
+                    docs.insert(uri.clone(), doc);
                     publish_diagnostics(connection, uri, diags)?;
                 }
             }
@@ -147,13 +152,19 @@ fn handle_notification(
             if let Ok(p) = serde_json::from_value::<DidSaveTextDocumentParams>(not.params) {
                 let uri = p.text_document.uri;
                 if let Some(text) = p.text {
-                    let diags = compute_diagnostics(&text);
-                    let ver = docs.get(&uri).map(|d| d.version).unwrap_or(0);
-                    docs.insert(uri.clone(), OpenDoc { version: ver, text });
-                    publish_diagnostics(connection, uri, diags)?;
+                    if let Some(existing) = docs.get(&uri)
+                        && existing.text == text
+                    {
+                        publish_diagnostics(connection, uri, existing.analysis.diagnostics.clone())?;
+                    } else {
+                        let ver = docs.get(&uri).map(|d| d.version).unwrap_or(0);
+                        let doc = OpenDoc::new(ver, text);
+                        let diags = doc.analysis.diagnostics.clone();
+                        docs.insert(uri.clone(), doc);
+                        publish_diagnostics(connection, uri, diags)?;
+                    }
                 } else if let Some(doc) = docs.get(&uri) {
-                    let diags = compute_diagnostics(&doc.text);
-                    publish_diagnostics(connection, uri, diags)?;
+                    publish_diagnostics(connection, uri, doc.analysis.diagnostics.clone())?;
                 }
             }
         }
@@ -193,18 +204,18 @@ fn dispatch_request(
     match req.method.as_str() {
         "textDocument/hover" => match serde_json::from_value::<TextDocumentPositionParams>(req.params) {
             Ok(p) => {
-                let res = docs
-                    .get(&p.text_document.uri)
-                    .and_then(|doc| hover_at_with_format(&doc.text, p.position, caps.hover_markdown));
+                let res = docs.get(&p.text_document.uri).and_then(|doc| {
+                    hover_at_cached(&doc.text, &doc.analysis, p.position, caps.hover_markdown)
+                });
                 ok_response(req.id, res)
             }
             Err(e) => err_response(req.id, ErrorCode::InvalidParams, e.to_string()),
         },
         "textDocument/definition" => match serde_json::from_value::<TextDocumentPositionParams>(req.params) {
             Ok(p) => {
-                let res = docs
-                    .get(&p.text_document.uri)
-                    .and_then(|doc| goto_definition(&p.text_document.uri, &doc.text, p.position));
+                let res = docs.get(&p.text_document.uri).and_then(|doc| {
+                    goto_definition_cached(&p.text_document.uri, &doc.text, &doc.analysis, p.position)
+                });
                 ok_response(req.id, res)
             }
             Err(e) => err_response(req.id, ErrorCode::InvalidParams, e.to_string()),
@@ -214,13 +225,15 @@ fn dispatch_request(
                 if caps.hierarchical_document_symbol {
                     let res = docs
                         .get(&p.text_document.uri)
-                        .map(|doc| document_symbols(&doc.text))
+                        .map(|doc| document_symbols_cached(&doc.text, &doc.analysis))
                         .unwrap_or_default();
                     ok_response(req.id, res)
                 } else {
                     let res = docs
                         .get(&p.text_document.uri)
-                        .map(|doc| symbol_information(&p.text_document.uri, &doc.text))
+                        .map(|doc| {
+                            symbol_information_cached(&p.text_document.uri, &doc.text, &doc.analysis)
+                        })
                         .unwrap_or_default();
                     ok_response(req.id, res)
                 }
@@ -242,9 +255,10 @@ fn dispatch_request(
                 let res = docs
                     .get(&p.text_document.uri)
                     .map(|doc| {
-                        code_actions_filtered(
+                        code_actions_cached(
                             &p.text_document.uri,
                             &doc.text,
+                            &doc.analysis,
                             p.range,
                             only,
                             caps.code_action_literal_support,

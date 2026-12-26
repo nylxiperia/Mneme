@@ -888,9 +888,9 @@ fn audit_p0_12_static_validate_blocks_all_outcome_bypasses() {
 
     // Bypass 5: Forged OpRef literal
     assert!(
-        make_prog(CoreExpr::Return(PureExpr::Lit(Val::OpRef(
+        make_prog(CoreExpr::Return(PureExpr::Lit(Val::OpRef(Box::new(
             OperationId::new("i", "n", "k")
-        ))))
+        )))))
         .static_validate()
         .is_err()
     );

@@ -586,7 +586,7 @@ impl<'a> InteractionHandler for SimHandler<'a> {
             match (contract.kind.clone(), &et) {
                 (EffectKind::ExternalWrite, JournalEventType::ReceiptConflict) => {
                     // Conflict requires explicit reconciliation; never treat as committed!
-                    return Ok(Val::Outcome(OutcomeVal::Unknown(op_id.clone())));
+                    return Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(op_id.clone()))));
                 }
                 (EffectKind::ExternalWrite, JournalEventType::ReceiptCommitted) => {
                     return Ok(Val::Outcome(OutcomeVal::Committed(Box::new(payload))));
@@ -596,7 +596,7 @@ impl<'a> InteractionHandler for SimHandler<'a> {
                 }
                 (EffectKind::ExternalWrite, JournalEventType::MarkedUnknown) => {
                     if !self.retry_unknown_on_restart {
-                        return Ok(Val::Outcome(OutcomeVal::Unknown(op_id.clone())));
+                        return Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(op_id.clone()))));
                     }
                     is_retry = true;
                 }
@@ -702,7 +702,7 @@ impl<'a> InteractionHandler for SimHandler<'a> {
                     &Val::Str("CRASH_OR_RECEIPT_LOST".to_string()),
                     self.world.now_ms,
                 )?;
-                Ok(Val::Outcome(OutcomeVal::Unknown(op_id.clone())))
+                Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(op_id.clone()))))
             }
             ExternalCallResult::Committed(val) => {
                 self.ledger.ingest_attempt_receipt(

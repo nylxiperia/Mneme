@@ -192,6 +192,11 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 errs.join("; ")
             )));
         }
+        self.run_workflow_validated(args)
+    }
+
+    /// Execute workflow assuming the caller has ALREADY validated `self.program.static_validate()`.
+    pub fn run_workflow_validated(&mut self, args: Vec<Val>) -> Result<RunResult, MachineError> {
         let mut env = BTreeMap::new();
         if args.len() != self.program.workflow.params.len() {
             return Err(MachineError::TypeMismatch(format!(
@@ -218,7 +223,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
         };
         let mut env = BTreeMap::new();
         env.insert(late.event_param.clone(), event);
-        env.insert(late.op_ref_param.clone(), Val::OpRef(op_ref));
+        env.insert(late.op_ref_param.clone(), Val::OpRef(Box::new(op_ref)));
         let value = self.eval_core(&late.body, &mut env)?;
         Ok(Some(self.finish(value)))
     }
@@ -233,7 +238,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
         };
         let mut env = BTreeMap::new();
         env.insert(rec.event_param.clone(), event);
-        env.insert(rec.op_ref_param.clone(), Val::OpRef(op_ref));
+        env.insert(rec.op_ref_param.clone(), Val::OpRef(Box::new(op_ref)));
         let value = self.eval_core(&rec.body, &mut env)?;
         Ok(Some(self.finish(value)))
     }
@@ -312,11 +317,11 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 let v = self.eval_pure(scrutinee, env, 0)?;
                 for arm in arms {
                     if let Some(binding) = match_pat(&arm.pat, &v) {
-                        let mut arm_env = env.clone();
+                        // Terminal branch: mutate `env` directly instead of cloning the full BTreeMap!
                         if let Some((k, bv)) = binding {
-                            arm_env.insert(k, bv);
+                            env.insert(k, bv);
                         }
-                        return self.eval_core(&arm.body, &mut arm_env);
+                        return self.eval_core(&arm.body, env);
                     }
                 }
                 Err(MachineError::NonExhaustiveMatch(format!(
@@ -328,18 +333,10 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 bind_ok,
                 next,
             } => {
-                let v = self.eval_pure(expr, env, 0)?;
-                match v {
-                    Val::ResultOk(inner) => {
-                        env.insert(bind_ok.clone(), *inner);
-                        self.eval_core(next, env)
-                    }
-                    Val::ResultErr(e) => Ok(Val::ResultErr(e)),
-                    Val::Outcome(_) => Err(MachineError::ForbiddenTryOnOutcome),
-                    other => Err(MachineError::TypeMismatch(format!(
-                        "TryResult expects ResultOk/ResultErr, got {other:?}"
-                    ))),
+                if let Some(early) = self.exec_try_result(expr, bind_ok, env)? {
+                    return Ok(early);
                 }
+                self.eval_core(next, env)
             }
             CoreExpr::Perform {
                 site_id,
@@ -349,46 +346,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 bind,
                 next,
             } => {
-                let contract = self
-                    .program
-                    .contracts
-                    .get(effect)
-                    .ok_or_else(|| MachineError::UnknownEffect(effect.0.clone()))?
-                    .clone();
-                let key_val = self.eval_pure(business_key, env, 0)?;
-                let key_str = key_val
-                    .as_str()
-                    .ok_or_else(|| {
-                        MachineError::TypeMismatch(format!(
-                            "business_key must evaluate to Str, got {key_val:?}"
-                        ))
-                    })?
-                    .to_string();
-                if contract.kind == EffectKind::ExternalWrite && key_str.trim().is_empty() {
-                    self.has_unpinned_write = true;
-                }
-                let input_val = self.eval_pure(input, env, 0)?;
-                let op_id = OperationId::new(
-                    self.handler.instance_id().to_string(),
-                    effect.0.clone(),
-                    key_str,
-                );
-                let result = self.handler.on_perform(site_id, &contract, &op_id, &input_val)?;
-                let key = op_id.canonical_key();
-                self.touched_ops.insert(key.clone());
-                if !self.race_claimed_ops.contains(&key)
-                    && let Some(frame) = self.race_scope_stack.last_mut()
-                {
-                    frame.push(op_id.clone());
-                }
-                self.trace.push(TraceStep {
-                    site_id: site_id.0.clone(),
-                    op_key: op_id.canonical_key(),
-                    effect_id: effect.0.clone(),
-                    input_digest: input_val.canonical_digest(),
-                    result_digest: result.canonical_digest(),
-                });
-                env.insert(bind.clone(), result);
+                self.exec_perform(site_id, effect, business_key, input, bind, env)?;
                 self.eval_core(next, env)
             }
             CoreExpr::Race {
@@ -399,41 +357,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 bind_pending_refs,
                 next,
             } => {
-                let res = self.handler.on_race_start(site_id, left, right)?;
-                let mut loser_ops = Vec::new();
-                if res.execute_loser_for_pending {
-                    self.race_scope_stack.push(Vec::new());
-                    let mut loser_env = env.clone();
-                    let loser_expr = if res.winner_is_left { right } else { left };
-                    let eval_res = self.eval_core(loser_expr, &mut loser_env);
-                    let raw_loser_ops = self.race_scope_stack.pop().unwrap_or_default();
-                    eval_res?;
-                    let mut seen = BTreeSet::new();
-                    for op in raw_loser_ops {
-                        let k = op.canonical_key();
-                        if !self.race_claimed_ops.contains(&k) && seen.insert(k) {
-                            loser_ops.push(op);
-                        }
-                    }
-                }
-                let pending = self.handler.on_race_finish(
-                    site_id,
-                    res.winner_is_left,
-                    res.execute_loser_for_pending,
-                    &loser_ops,
-                )?;
-                for p in &pending {
-                    self.race_claimed_ops.insert(p.canonical_key());
-                }
-                let mut winner_env = env.clone();
-                let winner_val = if res.winner_is_left {
-                    self.eval_core(left, &mut winner_env)?
-                } else {
-                    self.eval_core(right, &mut winner_env)?
-                };
-                let pending_vals = pending.into_iter().map(Val::OpRef).collect::<Vec<_>>();
-                env.insert(bind_winner.clone(), winner_val);
-                env.insert(bind_pending_refs.clone(), Val::List(pending_vals));
+                self.exec_race(site_id, left, right, bind_winner, bind_pending_refs, env)?;
                 self.eval_core(next, env)
             }
             CoreExpr::ObligationOp {
@@ -443,58 +367,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 bind,
                 next,
             } => {
-                let tref_val = self.eval_pure(target_ref, env, 0)?;
-                let op_id = match tref_val {
-                    Val::OpRef(id) => id,
-                    other => {
-                        return Err(MachineError::TypeMismatch(format!(
-                            "ObligationOp target_ref must be OpRef, got {other:?}"
-                        )));
-                    }
-                };
-                let (comp_key, payload) = match action {
-                    crate::ir::ObligationAction::Compensate {
-                        comp_business_key,
-                        comp_input,
-                        ..
-                    } => {
-                        let kv = self.eval_pure(comp_business_key, env, 0)?;
-                        let ks = kv
-                            .as_str()
-                            .ok_or_else(|| {
-                                MachineError::TypeMismatch(
-                                    "comp_business_key must evaluate to Str".to_string(),
-                                )
-                            })?
-                            .to_string();
-                        let pv = self.eval_pure(comp_input, env, 0)?;
-                        (Some(ks), Some(pv))
-                    }
-                    crate::ir::ObligationAction::Escalate { reason, .. } => {
-                        (None, Some(self.eval_pure(reason, env, 0)?))
-                    }
-                    crate::ir::ObligationAction::Reconcile { .. }
-                    | crate::ir::ObligationAction::Settle => (None, None),
-                };
-                let comp_contract = match action {
-                    crate::ir::ObligationAction::Compensate { comp_effect, .. } => {
-                        let c = self.program.contracts.get(comp_effect).ok_or_else(|| {
-                            MachineError::UnknownEffect(comp_effect.0.clone())
-                        })?;
-                        Some(c)
-                    }
-                    _ => None,
-                };
-                let out = self.handler.on_obligation_op(
-                    site_id,
-                    &op_id,
-                    action,
-                    comp_contract,
-                    comp_key,
-                    payload,
-                )?;
-                self.touched_ops.insert(op_id.canonical_key());
-                env.insert(bind.clone(), out);
+                self.exec_obligation_op(site_id, target_ref, action, bind, env)?;
                 self.eval_core(next, env)
             }
         }
@@ -512,18 +385,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 Ok(None)
             }
             crate::ir::CoreStep::TryResult { expr, bind_ok } => {
-                let v = self.eval_pure(expr, env, 0)?;
-                match v {
-                    Val::ResultOk(inner) => {
-                        env.insert(bind_ok.clone(), *inner);
-                        Ok(None)
-                    }
-                    Val::ResultErr(e) => Ok(Some(Val::ResultErr(e))),
-                    Val::Outcome(_) => Err(MachineError::ForbiddenTryOnOutcome),
-                    other => Err(MachineError::TypeMismatch(format!(
-                        "TryResult expects ResultOk/ResultErr, got {other:?}"
-                    ))),
-                }
+                self.exec_try_result(expr, bind_ok, env)
             }
             crate::ir::CoreStep::Perform {
                 site_id,
@@ -532,46 +394,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 input,
                 bind,
             } => {
-                let contract = self
-                    .program
-                    .contracts
-                    .get(effect)
-                    .ok_or_else(|| MachineError::UnknownEffect(effect.0.clone()))?
-                    .clone();
-                let key_val = self.eval_pure(business_key, env, 0)?;
-                let key_str = key_val
-                    .as_str()
-                    .ok_or_else(|| {
-                        MachineError::TypeMismatch(format!(
-                            "business_key must evaluate to Str, got {key_val:?}"
-                        ))
-                    })?
-                    .to_string();
-                if contract.kind == EffectKind::ExternalWrite && key_str.trim().is_empty() {
-                    self.has_unpinned_write = true;
-                }
-                let input_val = self.eval_pure(input, env, 0)?;
-                let op_id = OperationId::new(
-                    self.handler.instance_id().to_string(),
-                    effect.0.clone(),
-                    key_str,
-                );
-                let result = self.handler.on_perform(site_id, &contract, &op_id, &input_val)?;
-                let key = op_id.canonical_key();
-                self.touched_ops.insert(key.clone());
-                if !self.race_claimed_ops.contains(&key)
-                    && let Some(frame) = self.race_scope_stack.last_mut()
-                {
-                    frame.push(op_id.clone());
-                }
-                self.trace.push(TraceStep {
-                    site_id: site_id.0.clone(),
-                    op_key: op_id.canonical_key(),
-                    effect_id: effect.0.clone(),
-                    input_digest: input_val.canonical_digest(),
-                    result_digest: result.canonical_digest(),
-                });
-                env.insert(bind.clone(), result);
+                self.exec_perform(site_id, effect, business_key, input, bind, env)?;
                 Ok(None)
             }
             crate::ir::CoreStep::Race {
@@ -581,41 +404,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 bind_winner,
                 bind_pending_refs,
             } => {
-                let res = self.handler.on_race_start(site_id, left, right)?;
-                let mut loser_ops = Vec::new();
-                if res.execute_loser_for_pending {
-                    self.race_scope_stack.push(Vec::new());
-                    let mut loser_env = env.clone();
-                    let loser_expr = if res.winner_is_left { right } else { left };
-                    let eval_res = self.eval_core(loser_expr, &mut loser_env);
-                    let raw_loser_ops = self.race_scope_stack.pop().unwrap_or_default();
-                    eval_res?;
-                    let mut seen = BTreeSet::new();
-                    for op in raw_loser_ops {
-                        let k = op.canonical_key();
-                        if !self.race_claimed_ops.contains(&k) && seen.insert(k) {
-                            loser_ops.push(op);
-                        }
-                    }
-                }
-                let pending = self.handler.on_race_finish(
-                    site_id,
-                    res.winner_is_left,
-                    res.execute_loser_for_pending,
-                    &loser_ops,
-                )?;
-                for p in &pending {
-                    self.race_claimed_ops.insert(p.canonical_key());
-                }
-                let mut winner_env = env.clone();
-                let winner_val = if res.winner_is_left {
-                    self.eval_core(left, &mut winner_env)?
-                } else {
-                    self.eval_core(right, &mut winner_env)?
-                };
-                let pending_vals = pending.into_iter().map(Val::OpRef).collect::<Vec<_>>();
-                env.insert(bind_winner.clone(), winner_val);
-                env.insert(bind_pending_refs.clone(), Val::List(pending_vals));
+                self.exec_race(site_id, left, right, bind_winner, bind_pending_refs, env)?;
                 Ok(None)
             }
             crate::ir::CoreStep::ObligationOp {
@@ -624,61 +413,196 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 action,
                 bind,
             } => {
-                let tref_val = self.eval_pure(target_ref, env, 0)?;
-                let op_id = match tref_val {
-                    Val::OpRef(id) => id,
-                    other => {
-                        return Err(MachineError::TypeMismatch(format!(
-                            "ObligationOp target_ref must be OpRef, got {other:?}"
-                        )));
-                    }
-                };
-                let (comp_key, payload) = match action {
-                    crate::ir::ObligationAction::Compensate {
-                        comp_business_key,
-                        comp_input,
-                        ..
-                    } => {
-                        let kv = self.eval_pure(comp_business_key, env, 0)?;
-                        let ks = kv
-                            .as_str()
-                            .ok_or_else(|| {
-                                MachineError::TypeMismatch(
-                                    "comp_business_key must evaluate to Str".to_string(),
-                                )
-                            })?
-                            .to_string();
-                        let pv = self.eval_pure(comp_input, env, 0)?;
-                        (Some(ks), Some(pv))
-                    }
-                    crate::ir::ObligationAction::Escalate { reason, .. } => {
-                        (None, Some(self.eval_pure(reason, env, 0)?))
-                    }
-                    crate::ir::ObligationAction::Reconcile { .. }
-                    | crate::ir::ObligationAction::Settle => (None, None),
-                };
-                let comp_contract = match action {
-                    crate::ir::ObligationAction::Compensate { comp_effect, .. } => {
-                        let c = self.program.contracts.get(comp_effect).ok_or_else(|| {
-                            MachineError::UnknownEffect(comp_effect.0.clone())
-                        })?;
-                        Some(c)
-                    }
-                    _ => None,
-                };
-                let out = self.handler.on_obligation_op(
-                    site_id,
-                    &op_id,
-                    action,
-                    comp_contract,
-                    comp_key,
-                    payload,
-                )?;
-                self.touched_ops.insert(op_id.canonical_key());
-                env.insert(bind.clone(), out);
+                self.exec_obligation_op(site_id, target_ref, action, bind, env)?;
                 Ok(None)
             }
         }
+    }
+
+    fn exec_try_result(
+        &mut self,
+        expr: &PureExpr,
+        bind_ok: &str,
+        env: &mut BTreeMap<String, Val>,
+    ) -> Result<Option<Val>, MachineError> {
+        let v = self.eval_pure(expr, env, 0)?;
+        match v {
+            Val::ResultOk(inner) => {
+                env.insert(bind_ok.to_string(), *inner);
+                Ok(None)
+            }
+            Val::ResultErr(e) => Ok(Some(Val::ResultErr(e))),
+            Val::Outcome(_) => Err(MachineError::ForbiddenTryOnOutcome),
+            other => Err(MachineError::TypeMismatch(format!(
+                "TryResult expects ResultOk/ResultErr, got {other:?}"
+            ))),
+        }
+    }
+
+    fn exec_perform(
+        &mut self,
+        site_id: &SiteId,
+        effect: &EffectId,
+        business_key: &PureExpr,
+        input: &PureExpr,
+        bind: &str,
+        env: &mut BTreeMap<String, Val>,
+    ) -> Result<(), MachineError> {
+        let contract = self
+            .program
+            .contracts
+            .get(effect)
+            .ok_or_else(|| MachineError::UnknownEffect(effect.0.clone()))?;
+        let key_val = self.eval_pure(business_key, env, 0)?;
+        let key_str = key_val
+            .as_str()
+            .ok_or_else(|| {
+                MachineError::TypeMismatch(format!(
+                    "business_key must evaluate to Str, got {key_val:?}"
+                ))
+            })?
+            .to_string();
+        if contract.kind == EffectKind::ExternalWrite && key_str.trim().is_empty() {
+            self.has_unpinned_write = true;
+        }
+        let input_val = self.eval_pure(input, env, 0)?;
+        let op_id = OperationId::new(
+            self.handler.instance_id().to_string(),
+            effect.0.clone(),
+            key_str,
+        );
+        let result = self.handler.on_perform(site_id, contract, &op_id, &input_val)?;
+        let key = op_id.canonical_key();
+        self.touched_ops.insert(key.clone());
+        if !self.race_claimed_ops.contains(&key)
+            && let Some(frame) = self.race_scope_stack.last_mut()
+        {
+            frame.push(op_id);
+        }
+        self.trace.push(TraceStep {
+            site_id: site_id.0.clone(),
+            op_key: key,
+            effect_id: effect.0.clone(),
+            input_digest: input_val.canonical_digest(),
+            result_digest: result.canonical_digest(),
+        });
+        env.insert(bind.to_string(), result);
+        Ok(())
+    }
+
+    fn exec_race(
+        &mut self,
+        site_id: &SiteId,
+        left: &CoreExpr,
+        right: &CoreExpr,
+        bind_winner: &str,
+        bind_pending_refs: &str,
+        env: &mut BTreeMap<String, Val>,
+    ) -> Result<(), MachineError> {
+        let res = self.handler.on_race_start(site_id, left, right)?;
+        let mut loser_ops = Vec::new();
+        if res.execute_loser_for_pending {
+            self.race_scope_stack.push(Vec::new());
+            let mut loser_env = env.clone();
+            let loser_expr = if res.winner_is_left { right } else { left };
+            let eval_res = self.eval_core(loser_expr, &mut loser_env);
+            let raw_loser_ops = self.race_scope_stack.pop().unwrap_or_default();
+            eval_res?;
+            let mut seen = BTreeSet::new();
+            for op in raw_loser_ops {
+                let k = op.canonical_key();
+                if !self.race_claimed_ops.contains(&k) && seen.insert(k) {
+                    loser_ops.push(op);
+                }
+            }
+        }
+        let pending = self.handler.on_race_finish(
+            site_id,
+            res.winner_is_left,
+            res.execute_loser_for_pending,
+            &loser_ops,
+        )?;
+        for p in &pending {
+            self.race_claimed_ops.insert(p.canonical_key());
+        }
+        let mut winner_env = env.clone();
+        let winner_val = if res.winner_is_left {
+            self.eval_core(left, &mut winner_env)?
+        } else {
+            self.eval_core(right, &mut winner_env)?
+        };
+        let pending_vals = pending
+            .into_iter()
+            .map(|op| Val::OpRef(Box::new(op)))
+            .collect::<Vec<_>>();
+        env.insert(bind_winner.to_string(), winner_val);
+        env.insert(bind_pending_refs.to_string(), Val::List(pending_vals));
+        Ok(())
+    }
+
+    fn exec_obligation_op(
+        &mut self,
+        site_id: &SiteId,
+        target_ref: &PureExpr,
+        action: &crate::ir::ObligationAction,
+        bind: &str,
+        env: &mut BTreeMap<String, Val>,
+    ) -> Result<(), MachineError> {
+        let tref_val = self.eval_pure(target_ref, env, 0)?;
+        let op_id = match tref_val {
+            Val::OpRef(id) => id,
+            other => {
+                return Err(MachineError::TypeMismatch(format!(
+                    "ObligationOp target_ref must be OpRef, got {other:?}"
+                )));
+            }
+        };
+        let (comp_key, payload) = match action {
+            crate::ir::ObligationAction::Compensate {
+                comp_business_key,
+                comp_input,
+                ..
+            } => {
+                let kv = self.eval_pure(comp_business_key, env, 0)?;
+                let ks = kv
+                    .as_str()
+                    .ok_or_else(|| {
+                        MachineError::TypeMismatch(
+                            "comp_business_key must evaluate to Str".to_string(),
+                        )
+                    })?
+                    .to_string();
+                let pv = self.eval_pure(comp_input, env, 0)?;
+                (Some(ks), Some(pv))
+            }
+            crate::ir::ObligationAction::Escalate { reason, .. } => {
+                (None, Some(self.eval_pure(reason, env, 0)?))
+            }
+            crate::ir::ObligationAction::Reconcile { .. }
+            | crate::ir::ObligationAction::Settle => (None, None),
+        };
+        let comp_contract = match action {
+            crate::ir::ObligationAction::Compensate { comp_effect, .. } => {
+                let c = self
+                    .program
+                    .contracts
+                    .get(comp_effect)
+                    .ok_or_else(|| MachineError::UnknownEffect(comp_effect.0.clone()))?;
+                Some(c)
+            }
+            _ => None,
+        };
+        let out = self.handler.on_obligation_op(
+            site_id,
+            &op_id,
+            action,
+            comp_contract,
+            comp_key,
+            payload,
+        )?;
+        self.touched_ops.insert(op_id.canonical_key());
+        env.insert(bind.to_string(), out);
+        Ok(())
     }
 
     /// Zero-recursion heap-stack evaluator for `PureExpr`.
@@ -742,7 +666,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                 param_idx: usize,
                 rest_args: std::slice::Iter<'e, PureExpr>,
             },
-            PopEnv(BTreeMap<String, Val>),
+            PopEnv(Option<BTreeMap<String, Val>>),
         }
 
         enum Step<'e> {
@@ -899,11 +823,7 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                                     });
                                 }
                                 let saved = env_owned.replace(BTreeMap::new());
-                                if let Some(prev) = saved {
-                                    stack.push(PureCont::PopEnv(prev));
-                                } else {
-                                    stack.push(PureCont::PopEnv(init_env.clone()));
-                                }
+                                stack.push(PureCont::PopEnv(saved));
                                 state = Step::Eval(&def.body);
                             }
                         }
@@ -1136,17 +1056,13 @@ impl<'a, H: InteractionHandler> Machine<'a, H> {
                                     });
                                 }
                                 let saved = env_owned.replace(done);
-                                if let Some(prev) = saved {
-                                    stack.push(PureCont::PopEnv(prev));
-                                } else {
-                                    stack.push(PureCont::PopEnv(init_env.clone()));
-                                }
+                                stack.push(PureCont::PopEnv(saved));
                                 state = Step::Eval(body);
                             }
                         }
                         PureCont::PopEnv(prev_env) => {
                             call_depth = call_depth.saturating_sub(1);
-                            env_owned = Some(prev_env);
+                            env_owned = prev_env;
                             state = Step::Apply(val);
                         }
                     }
@@ -1495,12 +1411,12 @@ impl InteractionHandler for ReplayHandler {
                 (EffectKind::ExternalWrite, Some((JournalEventType::ReceiptConflict, _)))
                 | (EffectKind::ExternalWrite, Some((JournalEventType::MarkedUnknown, _)))
                 | (EffectKind::ExternalWrite, None) => {
-                    Val::Outcome(OutcomeVal::Unknown(expected_op_id))
+                    Val::Outcome(OutcomeVal::Unknown(Box::new(expected_op_id)))
                 }
                 (_, Some((_, p))) => p.clone(),
                 (_, None) => Val::Variant {
                     tag: "Pending".to_string(),
-                    payload: Box::new(Val::OpRef(expected_op_id)),
+                    payload: Box::new(Val::OpRef(Box::new(expected_op_id))),
                 },
             };
 
@@ -1534,7 +1450,7 @@ impl InteractionHandler for ReplayHandler {
 
         if self.allow_unrecorded_tail {
             return if contract.kind == EffectKind::ExternalWrite {
-                Ok(Val::Outcome(OutcomeVal::Unknown(op_id.clone())))
+                Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(op_id.clone()))))
             } else {
                 Ok(Val::Unit)
             };
@@ -1700,7 +1616,7 @@ impl InteractionHandler for ReplayHandler {
             return Ok(result);
         }
         if self.allow_unrecorded_tail {
-            return Ok(Val::OpRef(target_ref.clone()));
+            return Ok(Val::OpRef(Box::new(target_ref.clone())));
         }
         Err(MachineError::ReplayUnrecordedOp {
             op_key: format!("obl:{}:{op_key}", site_id.0),

@@ -141,7 +141,7 @@ impl Ledger {
                     &reason,
                     timestamp_ms,
                 )?;
-                Val::OpRef(target_op.clone())
+                Val::OpRef(Box::new(target_op.clone()))
             }
             LedgerObligationOp::Reconcile {
                 query_effect,
@@ -209,7 +209,7 @@ impl Ledger {
                     dedup_expires_ms,
                     timestamp_ms,
                 )?;
-                Val::OpRef(child_op_id)
+                Val::OpRef(Box::new(child_op_id))
             }
         };
 

@@ -234,7 +234,7 @@ pub fn verify_takeover(
     let total_recorded = replay_handler.total_recorded();
     {
         let mut machine = Machine::new(new_prog, &mut replay_handler);
-        match machine.run_workflow(workflow_args.to_vec()) {
+        match machine.run_workflow_validated(workflow_args.to_vec()) {
             Ok(run) => match replay_handler.verify_all_consumed() {
                 Ok(()) => {
                     replayed_ops = replay_handler.replayed_ops.clone();

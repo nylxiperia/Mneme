@@ -2,7 +2,7 @@
 //! diagnostics, canonical formatting, document symbols, CST-role-aware hover & go-to-definition,
 //! and verified Outcome QuickFixes with client-capability & kind filtering.
 
-use crate::ir::EffectKind;
+use crate::ir::{EffectKind, Program};
 use crate::lsp::proto::{
     CodeAction, Diagnostic, DocumentSymbol, Hover, Location, MarkupContent, Position, Range,
     SymbolInformation, TextEdit, Utf16LineIndex, WorkspaceEdit,
@@ -11,73 +11,98 @@ use crate::syntax::fmt::format_mneme;
 use crate::syntax::kinds::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::syntax::lexer::decode_string_literal;
 use crate::syntax::lower::lower_source_file;
-use crate::syntax::parser::parse;
+use crate::syntax::parser::{ParseOutput, parse};
 use rowan::{TextSize, TokenAtOffset};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Compute full parse + lowering + static-validation LSP diagnostics with exact UTF-16 ranges.
-pub fn compute_diagnostics(src: &str) -> Vec<Diagnostic> {
-    let idx = Utf16LineIndex::new(src);
-    let parsed = parse(src);
-    let mut out = Vec::new();
+/// Cached per-document LSP analysis (built once per document change; reused across
+/// hover, go-to-definition, documentSymbol, and codeAction with zero reparsing!).
+pub struct CachedDocAnalysis {
+    pub line_index: Utf16LineIndex,
+    pub parsed: ParseOutput,
+    pub lowered: Option<Program>,
+    pub diagnostics: Vec<Diagnostic>,
+}
 
-    for d in &parsed.errors {
-        out.push(Diagnostic {
-            range: idx.range_from_bytes(src, d.start, d.end.max(d.start + 1)),
-            severity: 1,
-            source: "mneme.parse".to_string(),
-            message: d.message.clone(),
-            code: Some("MN-PARSE".to_string()),
-        });
-    }
-    if !out.is_empty() {
-        return out;
-    }
+impl CachedDocAnalysis {
+    pub fn build(src: &str) -> Self {
+        let line_index = Utf16LineIndex::new(src);
+        let parsed = parse(src);
+        let mut diagnostics = Vec::new();
+        let mut lowered = None;
 
-    let prog = match lower_source_file(src, &parsed.root) {
-        Ok(p) => p,
-        Err(errs) => {
-            for d in errs {
-                out.push(Diagnostic {
-                    range: idx.range_from_bytes(src, d.start, d.end.max(d.start + 1)),
-                    severity: 1,
-                    source: "mneme.lower".to_string(),
-                    message: d.message,
-                    code: Some("MN-LOWER".to_string()),
-                });
-            }
-            return out;
-        }
-    };
-
-    let ext_write_effects: BTreeSet<String> = prog
-        .contracts
-        .values()
-        .filter(|c| c.kind == EffectKind::ExternalWrite)
-        .map(|c| c.id.0.clone())
-        .collect();
-
-    if let Err(static_errs) = prog.static_validate() {
-        let mut used_match_starts: BTreeSet<usize> = BTreeSet::new();
-        let mut used_return_starts: BTreeSet<usize> = BTreeSet::new();
-        for msg in static_errs {
-            let (s, e) = locate_static_error_span(
-                &parsed.root,
-                &msg,
-                &ext_write_effects,
-                &mut used_match_starts,
-                &mut used_return_starts,
-            );
-            out.push(Diagnostic {
-                range: idx.range_from_bytes(src, s, e),
+        for d in &parsed.errors {
+            diagnostics.push(Diagnostic {
+                range: line_index.range_from_bytes(src, d.start, d.end.max(d.start + 1)),
                 severity: 1,
-                source: "mneme.static".to_string(),
-                message: msg,
-                code: Some("MN-STATIC".to_string()),
+                source: "mneme.parse".to_string(),
+                message: d.message.clone(),
+                code: Some("MN-PARSE".to_string()),
             });
         }
+
+        if diagnostics.is_empty() {
+            match lower_source_file(src, &parsed.root) {
+                Ok(prog) => {
+                    let ext_write_effects: BTreeSet<String> = prog
+                        .contracts
+                        .values()
+                        .filter(|c| c.kind == EffectKind::ExternalWrite)
+                        .map(|c| c.id.0.clone())
+                        .collect();
+
+                    if let Err(static_errs) = prog.static_validate() {
+                        let mut used_match_starts: BTreeSet<usize> = BTreeSet::new();
+                        let mut used_return_starts: BTreeSet<usize> = BTreeSet::new();
+                        for msg in static_errs {
+                            let (s, e) = locate_static_error_span(
+                                &parsed.root,
+                                &msg,
+                                &ext_write_effects,
+                                &mut used_match_starts,
+                                &mut used_return_starts,
+                            );
+                            diagnostics.push(Diagnostic {
+                                range: line_index.range_from_bytes(src, s, e),
+                                severity: 1,
+                                source: "mneme.static".to_string(),
+                                message: msg,
+                                code: Some("MN-STATIC".to_string()),
+                            });
+                        }
+                    }
+                    lowered = Some(prog);
+                }
+                Err(errs) => {
+                    for d in errs {
+                        diagnostics.push(Diagnostic {
+                            range: line_index.range_from_bytes(
+                                src,
+                                d.start,
+                                d.end.max(d.start + 1),
+                            ),
+                            severity: 1,
+                            source: "mneme.lower".to_string(),
+                            message: d.message,
+                            code: Some("MN-LOWER".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        Self {
+            line_index,
+            parsed,
+            lowered,
+            diagnostics,
+        }
     }
-    out
+}
+
+/// Compute full parse + lowering + static-validation LSP diagnostics with exact UTF-16 ranges.
+pub fn compute_diagnostics(src: &str) -> Vec<Diagnostic> {
+    CachedDocAnalysis::build(src).diagnostics
 }
 
 pub fn format_document(src: &str) -> Option<Vec<TextEdit>> {
@@ -95,10 +120,22 @@ pub fn format_document(src: &str) -> Option<Vec<TextEdit>> {
 pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
     let idx = Utf16LineIndex::new(src);
     let parsed = parse(src);
+    document_symbols_with(&parsed.root, &idx, src)
+}
+
+pub fn document_symbols_cached(src: &str, doc: &CachedDocAnalysis) -> Vec<DocumentSymbol> {
+    document_symbols_with(&doc.parsed.root, &doc.line_index, src)
+}
+
+fn document_symbols_with(
+    root: &SyntaxNode,
+    idx: &Utf16LineIndex,
+    src: &str,
+) -> Vec<DocumentSymbol> {
     let mut syms = Vec::new();
 
-    for child in parsed.root.children() {
-        let range = node_range(&idx, src, &child);
+    for child in root.children() {
+        let range = node_range(idx, src, &child);
         match child.kind() {
             SyntaxKind::EFFECT_DECL => {
                 if let Some(tok) = first_token(&child, SyntaxKind::STRING) {
@@ -114,7 +151,7 @@ pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
                         detail: Some(kind_detail.to_string()),
                         kind: 11, // Interface
                         range,
-                        selection_range: token_range(&idx, src, &tok),
+                        selection_range: token_range(idx, src, &tok),
                     });
                 }
             }
@@ -125,7 +162,7 @@ pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
                         detail: Some("pure fn".to_string()),
                         kind: 12, // Function
                         range,
-                        selection_range: token_range(&idx, src, &tok),
+                        selection_range: token_range(idx, src, &tok),
                     });
                 }
             }
@@ -136,7 +173,7 @@ pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
                         detail: Some("workflow".to_string()),
                         kind: 6, // Method
                         range,
-                        selection_range: token_range(&idx, src, &tok),
+                        selection_range: token_range(idx, src, &tok),
                     });
                 }
             }
@@ -147,7 +184,7 @@ pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
                         detail: Some("handler".to_string()),
                         kind: 24, // Event
                         range,
-                        selection_range: token_range(&idx, src, &tok),
+                        selection_range: token_range(idx, src, &tok),
                     });
                 }
             }
@@ -160,7 +197,7 @@ pub fn document_symbols(src: &str) -> Vec<DocumentSymbol> {
                         detail: Some("epistemic & safety vow".to_string()),
                         kind: 23, // Struct
                         range,
-                        selection_range: token_range(&idx, src, &tok),
+                        selection_range: token_range(idx, src, &tok),
                     });
                 }
             }
@@ -184,16 +221,62 @@ pub fn symbol_information(uri: &str, src: &str) -> Vec<SymbolInformation> {
         .collect()
 }
 
+pub fn symbol_information_cached(
+    uri: &str,
+    src: &str,
+    doc: &CachedDocAnalysis,
+) -> Vec<SymbolInformation> {
+    document_symbols_cached(src, doc)
+        .into_iter()
+        .map(|s| SymbolInformation {
+            name: s.name,
+            kind: s.kind,
+            location: Location {
+                uri: uri.to_string(),
+                range: s.range,
+            },
+        })
+        .collect()
+}
+
 pub fn hover_at(src: &str, pos: Position) -> Option<Hover> {
     hover_at_with_format(src, pos, true)
 }
 
 pub fn hover_at_with_format(src: &str, pos: Position, prefer_markdown: bool) -> Option<Hover> {
     let idx = Utf16LineIndex::new(src);
-    let offset = idx.position_to_offset(src, pos);
     let parsed = parse(src);
-    let tok = token_at_byte_offset(&parsed.root, offset)?;
-    let range = token_range(&idx, src, &tok);
+    let lowered = lower_source_file(src, &parsed.root).ok();
+    hover_at_with(&parsed.root, &idx, lowered.as_ref(), src, pos, prefer_markdown)
+}
+
+pub fn hover_at_cached(
+    src: &str,
+    doc: &CachedDocAnalysis,
+    pos: Position,
+    prefer_markdown: bool,
+) -> Option<Hover> {
+    hover_at_with(
+        &doc.parsed.root,
+        &doc.line_index,
+        doc.lowered.as_ref(),
+        src,
+        pos,
+        prefer_markdown,
+    )
+}
+
+fn hover_at_with(
+    root: &SyntaxNode,
+    idx: &Utf16LineIndex,
+    lowered: Option<&Program>,
+    src: &str,
+    pos: Position,
+    prefer_markdown: bool,
+) -> Option<Hover> {
+    let offset = idx.position_to_offset(src, pos);
+    let tok = token_at_byte_offset(root, offset)?;
+    let range = token_range(idx, src, &tok);
     let mk = |md: String, plain: String| Hover {
         contents: MarkupContent {
             kind: if prefer_markdown {
@@ -210,7 +293,7 @@ pub fn hover_at_with_format(src: &str, pos: Position, prefer_markdown: bool) -> 
     if tok.kind() == SyntaxKind::STRING
         && is_effect_reference_token(&tok)
         && let Ok(name) = decode_string_literal(tok.text())
-        && let Ok(prog) = lower_source_file(src, &parsed.root)
+        && let Some(prog) = lowered
         && let Some(c) = prog.contracts.get(&crate::ir::EffectId(name))
     {
         let md = format!(
@@ -226,7 +309,7 @@ pub fn hover_at_with_format(src: &str, pos: Position, prefer_markdown: bool) -> 
 
     // 2. Pure fn (decl or call callee only) or workflow decl hover — NEVER shadowed local vars (P1-03!)
     if tok.kind() == SyntaxKind::IDENT
-        && let Ok(prog) = lower_source_file(src, &parsed.root)
+        && let Some(prog) = lowered
     {
         let name = tok.text();
         if is_pure_fn_reference_token(&tok)
@@ -295,23 +378,42 @@ pub fn hover_at_with_format(src: &str, pos: Position, prefer_markdown: bool) -> 
 
 pub fn goto_definition(uri: &str, src: &str, pos: Position) -> Option<Location> {
     let idx = Utf16LineIndex::new(src);
-    let offset = idx.position_to_offset(src, pos);
     let parsed = parse(src);
-    let tok = token_at_byte_offset(&parsed.root, offset)?;
+    goto_definition_with(uri, &parsed.root, &idx, src, pos)
+}
+
+pub fn goto_definition_cached(
+    uri: &str,
+    src: &str,
+    doc: &CachedDocAnalysis,
+    pos: Position,
+) -> Option<Location> {
+    goto_definition_with(uri, &doc.parsed.root, &doc.line_index, src, pos)
+}
+
+fn goto_definition_with(
+    uri: &str,
+    root: &SyntaxNode,
+    idx: &Utf16LineIndex,
+    src: &str,
+    pos: Position,
+) -> Option<Location> {
+    let offset = idx.position_to_offset(src, pos);
+    let tok = token_at_byte_offset(root, offset)?;
 
     // Jump from effect-role string ONLY -> `effect "..."` declaration (P1-03!)
     if tok.kind() == SyntaxKind::STRING
         && is_effect_reference_token(&tok)
         && let Ok(target_eff) = decode_string_literal(tok.text())
     {
-        for child in parsed.root.children() {
+        for child in root.children() {
             if child.kind() == SyntaxKind::EFFECT_DECL
                 && let Some(nt) = first_token(&child, SyntaxKind::STRING)
                 && decode_string_literal(nt.text()).ok().as_deref() == Some(target_eff.as_str())
             {
                 return Some(Location {
                     uri: uri.to_string(),
-                    range: token_range(&idx, src, &nt),
+                    range: token_range(idx, src, &nt),
                 });
             }
         }
@@ -320,14 +422,14 @@ pub fn goto_definition(uri: &str, src: &str, pos: Position) -> Option<Location> 
     // Jump from pure fn call callee / decl ONLY -> `pure fn <name>` declaration (P1-03!)
     if tok.kind() == SyntaxKind::IDENT && is_pure_fn_reference_token(&tok) {
         let name = tok.text();
-        for child in parsed.root.children() {
+        for child in root.children() {
             if child.kind() == SyntaxKind::PURE_FN_DECL
                 && let Some(nt) = first_token(&child, SyntaxKind::IDENT)
                 && nt.text() == name
             {
                 return Some(Location {
                     uri: uri.to_string(),
-                    range: token_range(&idx, src, &nt),
+                    range: token_range(idx, src, &nt),
                 });
             }
         }
@@ -351,23 +453,38 @@ pub fn code_actions_filtered(
     if !literal_support {
         return Vec::new();
     }
-    let idx = Utf16LineIndex::new(src);
-    let parsed = parse(src);
-    let ext_write_effects = collect_external_write_effects(&parsed.root);
-    let outcome_vars = collect_outcome_binding_names(&parsed.root, &ext_write_effects);
-    let orig_diag_count = compute_diagnostics(src).len();
+    let doc = CachedDocAnalysis::build(src);
+    code_actions_cached(uri, src, &doc, req_range, only_kinds, literal_support)
+}
+
+pub fn code_actions_cached(
+    uri: &str,
+    src: &str,
+    doc: &CachedDocAnalysis,
+    req_range: Range,
+    only_kinds: Option<&[String]>,
+    literal_support: bool,
+) -> Vec<CodeAction> {
+    if !literal_support {
+        return Vec::new();
+    }
+    let idx = &doc.line_index;
+    let root = &doc.parsed.root;
+    let orig_diag_count = doc.diagnostics.len();
     let mut actions = Vec::new();
 
     if kind_allowed("quickfix", only_kinds) {
-        let mut stack = vec![parsed.root.clone()];
+        let ext_write_effects = collect_external_write_effects(root);
+        let outcome_vars = collect_outcome_binding_names(root, &ext_write_effects);
+        let mut stack = vec![root.clone()];
         while let Some(node) = stack.pop() {
             if node.kind() == SyntaxKind::MATCH_EXPR {
-                let mrange = node_range(&idx, src, &node);
+                let mrange = node_range(idx, src, &node);
                 if ranges_overlap(mrange, req_range)
                     && let Some(action) = outcome_quickfix_for_match(
                         uri,
                         src,
-                        &idx,
+                        idx,
                         &node,
                         &outcome_vars,
                         orig_diag_count,

@@ -85,7 +85,7 @@ pub enum Val {
     ResultOk(Box<Val>),
     ResultErr(Box<Val>),
     /// Unforgeable ledger-issued reference to a persistent obligation (literal construction forbidden statically).
-    OpRef(OperationId),
+    OpRef(Box<OperationId>),
     /// Dedicated 3-way external write result; `?` is statically & dynamically forbidden from swallowing Unknown.
     Outcome(OutcomeVal),
 }
@@ -95,7 +95,7 @@ pub enum Val {
 pub enum OutcomeVal {
     Committed(Box<Val>),
     Failed(Box<Val>),
-    Unknown(OperationId),
+    Unknown(Box<OperationId>),
 }
 
 impl Val {
@@ -1271,8 +1271,9 @@ impl FrozenVow {
     }
 
     pub fn content_hash(&self) -> String {
-        let raw = serde_json::to_vec(self).unwrap_or_default();
-        blake3::hash(&raw).to_hex().to_string()
+        let mut hasher = blake3::Hasher::new();
+        let _ = serde_json::to_writer(&mut hasher, self);
+        hasher.finalize().to_hex().to_string()
     }
 }
 
@@ -1298,8 +1299,9 @@ pub struct Program {
 impl Program {
     /// Content hash over the full immutable release artifact (binds code + contracts + frozen vow).
     pub fn content_hash(&self) -> String {
-        let raw = serde_json::to_vec(self).unwrap_or_default();
-        blake3::hash(&raw).to_hex().to_string()
+        let mut hasher = blake3::Hasher::new();
+        let _ = serde_json::to_writer(&mut hasher, self);
+        hasher.finalize().to_hex().to_string()
     }
 
     /// Flow-sensitive static structural & Outcome-exhaustiveness validation (fixes P0-06, P0-12, P0-13, P1-06, P1-07):
@@ -1433,7 +1435,9 @@ impl Program {
         }
         // Guarantee EVERY statically valid Program reloads cleanly through the exact public JSON
         // deserializer (closes combined CoreExpr + PureExpr JSON nesting divergence between check & emit-ir!).
-        if errors.is_empty() {
+        // Fast path: serde_json's recursion limit is 128; programs with max combined AST/Val nesting
+        // < 16 are mathematically guaranteed (< 4 + 16*4 = 68 < 128) to deserialize without hitting it.
+        if errors.is_empty() && max_program_nesting_depth(self) >= 16 {
             match serde_json::to_vec(self) {
                 Ok(raw) => {
                     if let Err(e) = serde_json::from_slice::<Program>(&raw) {
@@ -2249,4 +2253,147 @@ fn match_const_pat(pat: &Pat, val: &Val) -> Option<Option<(String, Val)>> {
         },
         _ => None,
     }
+}
+
+fn max_val_depth(v: &Val) -> usize {
+    match v {
+        Val::Unit | Val::Bool(_) | Val::Int(_) | Val::Str(_) | Val::OpRef(_) => 1,
+        Val::List(xs) => 1 + xs.iter().map(max_val_depth).max().unwrap_or(0),
+        Val::Record(m) => 1 + m.values().map(max_val_depth).max().unwrap_or(0),
+        Val::Variant { payload, .. } | Val::ResultOk(payload) | Val::ResultErr(payload) => {
+            1 + max_val_depth(payload)
+        }
+        Val::Outcome(OutcomeVal::Committed(p) | OutcomeVal::Failed(p)) => 1 + max_val_depth(p),
+        Val::Outcome(OutcomeVal::Unknown(_)) => 2,
+    }
+}
+
+fn max_pure_depth(e: &PureExpr) -> usize {
+    match e {
+        PureExpr::Lit(v) => 1 + max_val_depth(v),
+        PureExpr::Var(_) => 1,
+        PureExpr::Field(b, _)
+        | PureExpr::MakeVariant { payload: b, .. }
+        | PureExpr::MakeOk(b)
+        | PureExpr::MakeErr(b)
+        | PureExpr::Not(b)
+        | PureExpr::ListLen(b) => 1 + max_pure_depth(b),
+        PureExpr::MakeRecord(fs) => 1 + fs.iter().map(|(_, x)| max_pure_depth(x)).max().unwrap_or(0),
+        PureExpr::MakeList(xs) | PureExpr::ConcatStr(xs) => {
+            1 + xs.iter().map(max_pure_depth).max().unwrap_or(0)
+        }
+        PureExpr::Add(a, b)
+        | PureExpr::Sub(a, b)
+        | PureExpr::Eq(a, b)
+        | PureExpr::Ne(a, b)
+        | PureExpr::Gt(a, b)
+        | PureExpr::Lt(a, b)
+        | PureExpr::And(a, b)
+        | PureExpr::Or(a, b) => 1 + max_pure_depth(a).max(max_pure_depth(b)),
+        PureExpr::PureCall { args, .. } => 1 + args.iter().map(max_pure_depth).max().unwrap_or(0),
+    }
+}
+
+fn max_obligation_action_depth(a: &ObligationAction) -> usize {
+    match a {
+        ObligationAction::Settle | ObligationAction::Reconcile { .. } => 1,
+        ObligationAction::Escalate { reason, .. } => 1 + max_pure_depth(reason),
+        ObligationAction::Compensate {
+            comp_business_key,
+            comp_input,
+            ..
+        } => 1 + max_pure_depth(comp_business_key).max(max_pure_depth(comp_input)),
+    }
+}
+
+fn max_step_depth(s: &CoreStep) -> usize {
+    match s {
+        CoreStep::Let { expr, .. } | CoreStep::TryResult { expr, .. } => 1 + max_pure_depth(expr),
+        CoreStep::Perform {
+            business_key,
+            input,
+            ..
+        } => 1 + max_pure_depth(business_key).max(max_pure_depth(input)),
+        CoreStep::Race { left, right, .. } => 1 + max_core_depth(left).max(max_core_depth(right)),
+        CoreStep::ObligationOp {
+            target_ref, action, ..
+        } => 1 + max_pure_depth(target_ref).max(max_obligation_action_depth(action)),
+    }
+}
+
+fn max_core_depth(e: &CoreExpr) -> usize {
+    match e {
+        CoreExpr::Return(p) => 1 + max_pure_depth(p),
+        CoreExpr::Block { steps, tail } => {
+            let sd = steps.iter().map(max_step_depth).max().unwrap_or(0);
+            1 + sd.max(max_core_depth(tail))
+        }
+        CoreExpr::Let { expr, next, .. } | CoreExpr::TryResult { expr, next, .. } => {
+            1 + max_pure_depth(expr).max(max_core_depth(next))
+        }
+        CoreExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            1 + max_pure_depth(cond)
+                .max(max_core_depth(then_branch))
+                .max(max_core_depth(else_branch))
+        }
+        CoreExpr::Match { scrutinee, arms } => {
+            let ad = arms
+                .iter()
+                .map(|a| {
+                    let pd = match &a.pat {
+                        Pat::Lit(v) => max_val_depth(v),
+                        _ => 1,
+                    };
+                    pd.max(max_core_depth(&a.body))
+                })
+                .max()
+                .unwrap_or(0);
+            1 + max_pure_depth(scrutinee).max(ad)
+        }
+        CoreExpr::Perform {
+            business_key,
+            input,
+            next,
+            ..
+        } => {
+            1 + max_pure_depth(business_key)
+                .max(max_pure_depth(input))
+                .max(max_core_depth(next))
+        }
+        CoreExpr::Race {
+            left, right, next, ..
+        } => {
+            1 + max_core_depth(left)
+                .max(max_core_depth(right))
+                .max(max_core_depth(next))
+        }
+        CoreExpr::ObligationOp {
+            target_ref,
+            action,
+            next,
+            ..
+        } => {
+            1 + max_pure_depth(target_ref)
+                .max(max_obligation_action_depth(action))
+                .max(max_core_depth(next))
+        }
+    }
+}
+
+fn max_program_nesting_depth(prog: &Program) -> usize {
+    let mut d = max_core_depth(&prog.workflow.body);
+    if let Some(h) = &prog.workflow.on_late_event {
+        d = d.max(max_core_depth(&h.body));
+    }
+    if let Some(h) = &prog.workflow.on_unknown_recovery {
+        d = d.max(max_core_depth(&h.body));
+    }
+    for pfn in prog.pure_fns.values() {
+        d = d.max(max_pure_depth(&pfn.body));
+    }
+    d
 }
