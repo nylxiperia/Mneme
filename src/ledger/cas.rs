@@ -108,7 +108,7 @@ impl Ledger {
         timestamp_ms: u64,
     ) -> Result<CasOutcome, LedgerError> {
         let new_epoch = snapshot.fencing_epoch.checked_add(1).ok_or_else(|| {
-            LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: fencing_epoch overflow".to_string())
+            LedgerError::IntegerOverflow("SQLITE_I64_OVERFLOW: fencing_epoch overflow".to_string())
         })?;
         let new_epoch_i64 = checked_sql_i64("new_epoch", new_epoch)?;
         let old_epoch_i64 = checked_sql_i64("fencing_epoch", snapshot.fencing_epoch)?;
@@ -394,17 +394,17 @@ pub fn persisted_epistemic_facts_with_total_from_events(
     for ev in events {
         match ev.event_type {
             JournalEventType::PreFetchedEvidence => {
-                if ev.effect_id.as_ref() == Some(target_effect)
-                    && let (Some(k), Some(v)) = (
-                        ev.payload.get_field("item_key").and_then(Val::as_str),
-                        ev.payload.get_field("committed").and_then(Val::as_bool),
-                    )
+                if let Some(pf) = crate::ledger::types::extract_prefetched_fact(
+                    ev.operation_id.as_ref(),
+                    ev.effect_id.as_ref(),
+                    &ev.payload,
+                ) && &pf.effect_id == target_effect
                 {
-                    conflicted.remove(k);
-                    if v {
-                        item_facts.insert(k.to_string(), true);
+                    conflicted.remove(&pf.item_key);
+                    if pf.committed {
+                        item_facts.insert(pf.item_key, true);
                     } else {
-                        item_facts.entry(k.to_string()).or_insert(false);
+                        item_facts.entry(pf.item_key).or_insert(false);
                     }
                 }
             }

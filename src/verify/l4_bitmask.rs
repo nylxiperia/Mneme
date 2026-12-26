@@ -560,12 +560,13 @@ fn enumerate_candidate_worlds(ctx: &EpistemicContext, new_prog: &Program) -> Enu
 }
 
 #[inline]
-fn indices_to_mask(indices: &[usize]) -> u64 {
+fn indices_to_mask(indices: &[usize]) -> Option<u64> {
     let mut m = 0u64;
     for &i in indices {
-        m |= 1u64 << i;
+        let bit = 1u64.checked_shl(u32::try_from(i).ok()?)?;
+        m |= bit;
     }
-    m
+    Some(m)
 }
 
 #[inline]
@@ -638,9 +639,9 @@ fn find_first_collision(
 ) -> Option<TwoWorldWitness> {
     let include_count = retains_aggregate && ctx.exact_committed_count.is_some();
     let require_agg = has_aggregate_commitment(commitments);
-    let obs_mask = indices_to_mask(obs_bits);
+    let obs_mask = indices_to_mask(obs_bits)?;
     let rel_idxs = relevant_commitment_indices(ctx, commitments);
-    let rel_mask = indices_to_mask(&rel_idxs);
+    let rel_mask = indices_to_mask(&rel_idxs)?;
 
     let mut classes: BTreeMap<ObsSignature, Vec<WorldMask>> = BTreeMap::new();
     for &w in worlds {
@@ -742,17 +743,23 @@ pub fn solve_minimal_prefetch_hitting_set(
     candidates: &[usize],
     retains_aggregate: bool,
 ) -> HittingSetOutcome {
-    if candidates.len() > 64
-        || base_obs.iter().any(|&i| i >= 64)
-        || candidates.iter().any(|&i| i >= 64)
+    let bit_limit = u64::BITS as usize;
+    if ctx.item_keys.len() > bit_limit
+        || candidates.len() > bit_limit
+        || base_obs.iter().any(|&i| i >= bit_limit)
+        || candidates.iter().any(|&i| i >= bit_limit)
     {
         return HittingSetOutcome::BudgetExceeded;
     }
     let include_count = retains_aggregate && ctx.exact_committed_count.is_some();
     let require_agg = has_aggregate_commitment(commitments);
     let rel_idxs = relevant_commitment_indices(ctx, commitments);
-    let obs_mask = indices_to_mask(base_obs);
-    let rel_mask = indices_to_mask(&rel_idxs);
+    let Some(obs_mask) = indices_to_mask(base_obs) else {
+        return HittingSetOutcome::BudgetExceeded;
+    };
+    let Some(rel_mask) = indices_to_mask(&rel_idxs) else {
+        return HittingSetOutcome::BudgetExceeded;
+    };
 
     let mut classes: BTreeMap<ObsSignature, Vec<WorldMask>> = BTreeMap::new();
     for &w in worlds {

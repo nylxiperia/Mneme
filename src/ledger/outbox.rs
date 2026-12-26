@@ -871,7 +871,7 @@ pub(super) fn alloc_attempt_id_tx(
         .prepare_cached("SELECT next_attempt_seq FROM instances WHERE instance_id = ?1")?
         .query_row(params![instance_id], |r| r.get(0))?;
     let next_i64 = cur.checked_add(1).ok_or_else(|| {
-        LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: next_attempt_seq overflow".to_string())
+        LedgerError::IntegerOverflow("SQLITE_I64_OVERFLOW: next_attempt_seq overflow".to_string())
     })?;
     let next = next_i64 as u64;
     tx.prepare_cached("UPDATE instances SET next_attempt_seq = ?1 WHERE instance_id = ?2")?
@@ -905,7 +905,7 @@ pub(super) fn append_event_tx(
         .prepare_cached("SELECT journal_seq FROM instances WHERE instance_id = ?1")?
         .query_row(params![instance_id], |r| r.get(0))?;
     let next_seq_i64 = cur_seq.checked_add(1).ok_or_else(|| {
-        LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: journal_seq overflow".to_string())
+        LedgerError::IntegerOverflow("SQLITE_I64_OVERFLOW: journal_seq overflow".to_string())
     })?;
     let next_seq = next_seq_i64 as u64;
     let op_json = match op_id {

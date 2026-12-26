@@ -1167,4 +1167,3 @@ fn match_pat(pat: &Pat, val: &Val) -> Option<Option<(String, Val)>> {
         },
     }
 }
-

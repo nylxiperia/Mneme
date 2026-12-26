@@ -267,8 +267,8 @@ fn wave0_p0_sqlite_i64_overflow_guard_prevents_negative_expiry_wraparound() {
         )
         .expect_err("u64::MAX dedup_expires_ms must fail");
     assert!(
-        matches!(err, LedgerError::InvalidTransition(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
-        "expected SQLITE_I64_OVERFLOW, got {err:?}"
+        matches!(err, LedgerError::IntegerOverflow(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected IntegerOverflow SQLITE_I64_OVERFLOW, got {err:?}"
     );
 
     // Valid intent, then register_approval with u64::MAX must also fail
@@ -290,8 +290,8 @@ fn wave0_p0_sqlite_i64_overflow_guard_prevents_negative_expiry_wraparound() {
         .register_approval_subscription("inst-i64", 1, "corr-1", &op.canonical_key(), u64::MAX)
         .expect_err("u64::MAX approval expires_ms must fail");
     assert!(
-        matches!(app_err, LedgerError::InvalidTransition(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
-        "expected SQLITE_I64_OVERFLOW, got {app_err:?}"
+        matches!(app_err, LedgerError::IntegerOverflow(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected IntegerOverflow SQLITE_I64_OVERFLOW, got {app_err:?}"
     );
 }
 
@@ -571,14 +571,383 @@ fn codex_review_p0_02_receipt_committed_payload_item_key_cannot_bypass_monotonic
 }
 
 #[test]
-fn codex_review_p1_02_and_p1_06_timestamp_overflow_and_lsp_didsave_guard() {
-    // P1-02: create_instance with u64::MAX must fail cleanly with SQLITE_I64_OVERFLOW
+fn codex_review_p1_02_sqlite_integer_overflow_guards() {
     let mut ledger = Ledger::open_in_memory().expect("mem");
+    // 1. create_instance timestamp > i64::MAX -> IntegerOverflow
     let err = ledger
         .create_instance("inst-ovf", &mneme::ir::ArtifactId("v1".to_string()), u64::MAX)
         .expect_err("u64::MAX timestamp in create_instance must fail");
     assert!(
-        matches!(err, LedgerError::InvalidTransition(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
-        "expected SQLITE_I64_OVERFLOW, got {err:?}"
+        matches!(err, LedgerError::IntegerOverflow(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected IntegerOverflow, got {err:?}"
     );
+
+    // 2. record_public_fact / append_event_tx timestamp > i64::MAX -> IntegerOverflow
+    ledger
+        .create_instance("inst-ovf-2", &mneme::ir::ArtifactId("v1".to_string()), 10)
+        .expect("create");
+    let op = OperationId::new("inst-ovf-2", "billing.charge", "A");
+    let err2 = ledger
+        .record_public_fact(
+            "inst-ovf-2",
+            1,
+            Some(&op),
+            Some(&charge_eff()),
+            mneme::ledger::PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("A".to_string())),
+                ("committed", Val::Bool(true)),
+            ]),
+            u64::MAX,
+        )
+        .expect_err("u64::MAX timestamp in append_event_tx must fail");
+    assert!(
+        matches!(err2, LedgerError::IntegerOverflow(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected IntegerOverflow, got {err2:?}"
+    );
+
+    // 3. dedup_expires_ms > i64::MAX -> IntegerOverflow
+    let err3 = ledger
+        .record_initial_intent(
+            "inst-ovf-2",
+            1,
+            &op,
+            &charge_eff(),
+            1,
+            None,
+            &Val::record([("amount", Val::Int(10))]),
+            Some("dk-ovf"),
+            Some(u64::MAX),
+            20,
+        )
+        .expect_err("u64::MAX dedup_expires_ms must fail");
+    assert!(
+        matches!(err3, LedgerError::IntegerOverflow(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected IntegerOverflow, got {err3:?}"
+    );
+}
+
+#[test]
+fn codex_review_p1_06_and_p2_01_lsp_lifecycle_guards() {
+    use lsp_server::{Connection, Message, Notification, Request, RequestId};
+    use serde_json::json;
+
+    let (client, server) = Connection::memory();
+    let handle = std::thread::spawn(move || mneme::lsp::serve_connection(&server));
+
+    // Initialize handshake
+    client
+        .sender
+        .send(Message::Request(Request {
+            id: RequestId::from(1),
+            method: "initialize".to_string(),
+            params: json!({ "capabilities": {} }),
+        }))
+        .expect("send init");
+    let _ = client.receiver.recv().expect("init resp");
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "initialized".to_string(),
+            params: json!({}),
+        }))
+        .expect("send initialized");
+
+    let uri = "file:///lifecycle_guard.mn";
+    let v1 = "artifact \"v1\";\nsemantics 1;\nfuel 100;\nworkflow w() { return 1; }\n";
+    let v2 = "artifact \"v2\";\nsemantics 1;\nfuel 100;\nworkflow w() { return 2; }\n";
+
+    // didOpen v1
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didOpen".to_string(),
+            params: json!({
+                "textDocument": { "uri": uri, "languageId": "mneme", "version": 1, "text": v1 }
+            }),
+        }))
+        .expect("didOpen");
+    let _ = client.receiver.recv().expect("diag1");
+
+    // didChange v2
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didChange".to_string(),
+            params: json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": v2 }]
+            }),
+        }))
+        .expect("didChange v2");
+    let _ = client.receiver.recv().expect("diag2");
+
+    // Unversioned didSave carrying STALE v1 text MUST NOT roll back v2!
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didSave".to_string(),
+            params: json!({ "textDocument": { "uri": uri }, "text": v1 }),
+        }))
+        .expect("didSave stale v1");
+    let _ = client.receiver.recv().expect("diagSave");
+
+    // Verify formatting still sees v2 (NOT rolled back to v1)
+    client
+        .sender
+        .send(Message::Request(Request {
+            id: RequestId::from(2),
+            method: "textDocument/formatting".to_string(),
+            params: json!({ "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } }),
+        }))
+        .expect("fmt1");
+    let fmt1 = loop {
+        if let Message::Response(r) = client.receiver.recv().expect("r")
+            && r.id == RequestId::from(2)
+        {
+            break r;
+        }
+    };
+    let fmt1_text = fmt1.response_result.expect("fmt1 res")[0]["newText"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    assert!(
+        fmt1_text.contains("artifact \"v2\""),
+        "didSave must not roll back versioned didChange v2; got:\n{fmt1_text}"
+    );
+
+    // didClose
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didClose".to_string(),
+            params: json!({ "textDocument": { "uri": uri } }),
+        }))
+        .expect("didClose");
+    let _ = client.receiver.recv().expect("diagClose");
+
+    // didSave after didClose MUST NOT resurrect closed doc
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didSave".to_string(),
+            params: json!({ "textDocument": { "uri": uri }, "text": v2 }),
+        }))
+        .expect("didSave closed");
+
+    // didChange after didClose MUST NOT resurrect closed doc (P2-01!)
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "textDocument/didChange".to_string(),
+            params: json!({
+                "textDocument": { "uri": uri, "version": 3 },
+                "contentChanges": [{ "text": v2 }]
+            }),
+        }))
+        .expect("didChange closed");
+
+    // Formatting on closed doc must return null (not resurrected!)
+    client
+        .sender
+        .send(Message::Request(Request {
+            id: RequestId::from(3),
+            method: "textDocument/formatting".to_string(),
+            params: json!({ "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } }),
+        }))
+        .expect("fmt2");
+    let fmt2 = loop {
+        if let Message::Response(r) = client.receiver.recv().expect("r2")
+            && r.id == RequestId::from(3)
+        {
+            break r;
+        }
+    };
+    assert_eq!(
+        fmt2.response_result.expect("fmt2 ok"),
+        serde_json::Value::Null,
+        "closed doc must not be resurrected by didSave or didChange"
+    );
+
+    // Clean shutdown
+    client
+        .sender
+        .send(Message::Request(Request {
+            id: RequestId::from(4),
+            method: "shutdown".to_string(),
+            params: serde_json::Value::Null,
+        }))
+        .expect("shutdown");
+    let _ = client.receiver.recv().expect("shutdown resp");
+    client
+        .sender
+        .send(Message::Notification(Notification {
+            method: "exit".to_string(),
+            params: serde_json::Value::Null,
+        }))
+        .expect("exit");
+    handle.join().expect("join").expect("lsp clean exit");
+}
+
+#[test]
+fn codex_review_round2_p1_01_mark_unknown_if_in_flight_contract() {
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance("inst-mu", &mneme::ir::ArtifactId("v1".to_string()), 10)
+        .expect("create");
+    let op = OperationId::new("inst-mu", "billing.charge", "ord-mu");
+    let (_, att) = ledger
+        .record_initial_intent(
+            "inst-mu",
+            1,
+            &op,
+            &charge_eff(),
+            1,
+            None,
+            &Val::record([("amount", Val::Int(10))]),
+            Some("dk-mu"),
+            Some(5000),
+            20,
+        )
+        .expect("intent");
+
+    // IntegerOverflow MUST propagate (never swallowed as terminal no-op!)
+    let ovf_err = ledger
+        .mark_unknown_if_in_flight("inst-mu", 1, &op, &Val::Str("boom".to_string()), u64::MAX)
+        .expect_err("u64::MAX timestamp must propagate IntegerOverflow");
+    assert!(matches!(ovf_err, LedgerError::IntegerOverflow(_)));
+
+    // Requested -> Unknown returns Ok(true)
+    assert!(
+        ledger
+            .mark_unknown_if_in_flight("inst-mu", 1, &op, &Val::Str("timeout".to_string()), 30)
+            .expect("mark unknown")
+    );
+    // Already Unknown -> returns Ok(false)
+    assert!(
+        !ledger
+            .mark_unknown_if_in_flight("inst-mu", 1, &op, &Val::Str("again".to_string()), 35)
+            .expect("already unknown")
+    );
+    // Committed terminal -> returns Ok(false)
+    ledger
+        .ingest_attempt_receipt("inst-mu", &att, 1, true, &Val::Bool(true), 40)
+        .expect("commit");
+    assert!(
+        !ledger
+            .mark_unknown_if_in_flight("inst-mu", 1, &op, &Val::Str("late".to_string()), 45)
+            .expect("terminal")
+    );
+}
+
+#[test]
+fn codex_review_round2_p1_02_prefetched_fact_consumer_parity() {
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance("inst-pf", &mneme::ir::ArtifactId("v1".to_string()), 10)
+        .expect("create");
+    let op = OperationId::new("inst-pf", "billing.charge", "item-x");
+    ledger
+        .record_initial_intent(
+            "inst-pf",
+            1,
+            &op,
+            &charge_eff(),
+            1,
+            None,
+            &Val::record([("amount", Val::Int(50))]),
+            Some("dk-pf"),
+            Some(5000),
+            20,
+        )
+        .expect("intent");
+    ledger
+        .transition_obligation(
+            "inst-pf",
+            1,
+            &op,
+            mneme::ledger::ObligationState::Unknown,
+            &Val::Str("crash".to_string()),
+            25,
+        )
+        .expect("unknown");
+    ledger
+        .transition_obligation(
+            "inst-pf",
+            1,
+            &op,
+            mneme::ledger::ObligationState::Reconciling,
+            &Val::Str("query".to_string()),
+            30,
+        )
+        .expect("reconciling");
+
+    // Incomplete PreFetchedEvidence (missing committed bool) is rejected at write time
+    let bad = ledger.record_public_fact(
+        "inst-pf",
+        1,
+        Some(&op),
+        None,
+        mneme::ledger::PublicFactKind::PreFetchedEvidence,
+        &Val::record([("item_key", Val::Str("item-x".to_string()))]),
+        35,
+    );
+    assert!(bad.is_err(), "PreFetchedEvidence without committed bool must fail");
+
+    // Op-bound PreFetchedEvidence omitting explicit effect_id and payload.item_key is normalized
+    // so BOTH L4 and reconciliation see the EXACT same fact!
+    ledger
+        .record_public_fact(
+            "inst-pf",
+            1,
+            Some(&op),
+            None,
+            mneme::ledger::PublicFactKind::PreFetchedEvidence,
+            &Val::record([("committed", Val::Bool(false))]),
+            40,
+        )
+        .expect("op-bound normalized prefetched fact");
+
+    // L4 reducer observes item-x = false
+    let events = ledger.list_events("inst-pf").expect("events");
+    let (facts, _, _) =
+        mneme::ledger::persisted_epistemic_facts_with_total_from_events(&events, &charge_eff());
+    assert_eq!(facts.get("item-x"), Some(&false));
+
+    // Reconciliation consumer ALSO observes item-x = false (allowing Reconciling -> Failed)
+    ledger
+        .transition_obligation(
+            "inst-pf",
+            1,
+            &op,
+            mneme::ledger::ObligationState::Failed,
+            &Val::Str("reconciled_negative".to_string()),
+            45,
+        )
+        .expect("reconciliation must agree with L4 on normalized op-bound PreFetchedEvidence");
+}
+
+#[test]
+fn codex_review_round2_p1_03_hitting_set_gt64_domain_guard() {
+    use mneme::ir::FutureCommitment;
+    use mneme::verify::{EpistemicContext, HittingSetOutcome, solve_minimal_prefetch_hitting_set};
+
+    let items: Vec<String> = (0..70).map(|i| format!("item-{i}")).collect();
+    let ctx = EpistemicContext {
+        target_effect: charge_eff(),
+        query_effect: query_eff(),
+        item_keys: items.clone(),
+        exact_committed_count: Some(1),
+        ledger_item_facts: std::collections::BTreeMap::new(),
+        max_exact_worlds: 65_536,
+    };
+    let commitments = vec![FutureCommitment::CancelAnyItem {
+        charge_effect: charge_eff(),
+        refund_effect: mneme::scenarios::refund_eff(),
+        item_keys: items,
+    }];
+    // Even with small base_obs & candidates, ctx.item_keys.len() > 64 must return BudgetExceeded (no shift UB/panic!)
+    let out = solve_minimal_prefetch_hitting_set(&[1u64, 2u64], &ctx, &commitments, &[0], &[1], true);
+    assert_eq!(out, HittingSetOutcome::BudgetExceeded);
 }

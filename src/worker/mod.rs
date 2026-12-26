@@ -1,6 +1,6 @@
 //! Language-agnostic Typed Worker Protocol (NDJSON over stdio),
-//! Built-in Reference Worker (`mock`), Process-Isolated Subprocess Client (`stdio`, behind `worker-process`),
-//! and Bounded Fan-Out Coordinator (`fanout`, behind `worker-process`).
+//! Built-in Reference Worker (`mock`), Bounded Fan-Out Coordinator (`fanout`),
+//! and Process-Isolated Subprocess Client (`stdio`, behind `worker-process`).
 
 pub mod fanout;
 pub mod mock;

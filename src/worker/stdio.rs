@@ -17,6 +17,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+struct NotifyOnDrop(mpsc::SyncSender<()>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 /// Real OS subprocess client communicating via bounded-line NDJSON over stdin/stdout,
 /// wrapped in a Windows Job Object (`KILL_ON_JOB_CLOSE`) / Unix ProcessGroup via `process-wrap`
 /// so grandchild processes are atomically reaped on kill/drop/crash (closes P0-8, P1-1, and Windows pipe-join deadlock!).
@@ -24,8 +32,10 @@ pub struct StdioWorkerClient {
     child: Box<dyn ChildWrapper>,
     write_tx: Option<mpsc::SyncSender<String>>,
     writer_handle: Option<JoinHandle<()>>,
+    writer_done: Option<Receiver<()>>,
     line_rx: Option<Receiver<Result<String, WorkerError>>>,
     reader_handle: Option<JoinHandle<()>>,
+    reader_done: Option<Receiver<()>>,
 }
 
 impl Drop for StdioWorkerClient {
@@ -74,7 +84,9 @@ impl StdioWorkerClient {
             .ok_or_else(|| WorkerError::Io("missing child stdout".to_string()))?;
 
         let (tx, rx) = mpsc::sync_channel::<Result<String, WorkerError>>(64);
+        let (rd_done_tx, rd_done_rx) = mpsc::sync_channel::<()>(1);
         let reader_handle = std::thread::spawn(move || {
+            let _notify = NotifyOnDrop(rd_done_tx);
             let mut reader = BufReader::new(stdout);
             let mut buf: Vec<u8> = Vec::with_capacity(4096);
             loop {
@@ -140,7 +152,9 @@ impl StdioWorkerClient {
         });
 
         let (wtx, wrx) = mpsc::sync_channel::<String>(16);
+        let (wr_done_tx, wr_done_rx) = mpsc::sync_channel::<()>(1);
         let writer_handle = std::thread::spawn(move || {
+            let _notify = NotifyOnDrop(wr_done_tx);
             let mut stdin = stdin;
             while let Ok(line) = wrx.recv() {
                 if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
@@ -153,8 +167,10 @@ impl StdioWorkerClient {
             child,
             write_tx: Some(wtx),
             writer_handle: Some(writer_handle),
+            writer_done: Some(wr_done_rx),
             line_rx: Some(rx),
             reader_handle: Some(reader_handle),
+            reader_done: Some(rd_done_rx),
         })
     }
 
@@ -558,26 +574,28 @@ impl StdioWorkerClient {
             }
         };
 
-        // Unified post-claim error convergence (closes P1-01!):
+        // Unified post-claim error convergence (closes Round-1 & Round-2 P1-01!):
         // ANY non-terminal failure after claiming & dispatching MUST persist `ObligationState::Unknown`
-        // (unless the obligation is already terminal) and propagate ledger persistence failures!
+        // unless the obligation is ALREADY terminal/Unknown; ALL ledger errors (including
+        // `IntegerOverflow`, `FencingRejected`, `Sql`, `SnapshotConflict`) propagate WITH the original
+        // worker error preserved as context!
         if let Err(err) = loop_res {
             let reason = match err {
                 WorkerError::Timeout => "WORKER_DEADLINE_EXCEEDED".to_string(),
                 ref other => format!("WORKER_POST_CLAIM_ERROR: {other}"),
             };
-            match ledger.transition_obligation(
+            if let Err(le) = ledger.mark_unknown_if_in_flight(
                 &req_instance_id,
                 req_epoch,
                 &req_op_id,
-                ObligationState::Unknown,
                 &Val::Str(reason),
                 now_ms,
             ) {
-                Ok(_) => return Err(err),
-                Err(crate::ledger::LedgerError::InvalidTransition(_)) => return Err(err),
-                Err(le) => return Err(WorkerError::from(le)),
+                return Err(WorkerError::Ledger(format!(
+                    "failed to persist Unknown after worker error ({err}): {le}"
+                )));
             }
+            return Err(err);
         }
         loop_res
     }
@@ -586,27 +604,73 @@ impl StdioWorkerClient {
         let _ = self.write_tx.take();
         let _ = self.line_rx.take();
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut first_err: Option<WorkerError> = None;
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
+                        if let Err(e) = self.child.kill() {
+                            first_err.get_or_insert_with(|| {
+                                WorkerError::Io(format!("kill worker during shutdown: {e}"))
+                            });
+                        }
+                        if let Err(e) = self.child.wait() {
+                            first_err.get_or_insert_with(|| {
+                                WorkerError::Io(format!("wait worker after kill: {e}"))
+                            });
+                        }
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(_) => break,
+                Err(e) => {
+                    first_err.get_or_insert_with(|| {
+                        WorkerError::Io(format!("try_wait worker during shutdown: {e}"))
+                    });
+                    break;
+                }
             }
         }
-        if let Some(h) = self.writer_handle.take() {
-            let _ = h.join();
+        let join_bounded = |name: &str,
+                            handle: Option<JoinHandle<()>>,
+                            done: Option<Receiver<()>>,
+                            first_err: &mut Option<WorkerError>| {
+            if let Some(h) = handle {
+                let exited = match done {
+                    Some(rx) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        matches!(rx.recv_timeout(rem), Ok(()) | Err(RecvTimeoutError::Disconnected))
+                    }
+                    None => true,
+                };
+                if exited {
+                    if h.join().is_err() {
+                        first_err.get_or_insert_with(|| {
+                            WorkerError::Io(format!("worker {name} thread panicked during shutdown"))
+                        });
+                    }
+                } else {
+                    first_err.get_or_insert(WorkerError::Timeout);
+                }
+            }
+        };
+        join_bounded(
+            "writer",
+            self.writer_handle.take(),
+            self.writer_done.take(),
+            &mut first_err,
+        );
+        join_bounded(
+            "reader",
+            self.reader_handle.take(),
+            self.reader_done.take(),
+            &mut first_err,
+        );
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-        if let Some(h) = self.reader_handle.take() {
-            let _ = h.join();
-        }
-        Ok(())
     }
 }
 
@@ -755,4 +819,3 @@ where
         detail,
     })
 }
-

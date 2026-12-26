@@ -7,7 +7,7 @@ use crate::ledger::outbox::{alloc_attempt_id_tx, append_event_tx, check_epoch_ex
 use crate::ledger::schema::Ledger;
 use crate::ledger::types::{
     ApprovalResolveOutcome, ExternalFactStatus, JournalEventType, LedgerError, LedgerObligationOp,
-    ObligationState, PublicFactKind, checked_sql_i64,
+    ObligationState, PublicFactKind, checked_sql_i64, extract_prefetched_fact,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -746,7 +746,58 @@ impl Ledger {
         Ok(seq)
     }
 
-    /// Record a narrowed public external fact (enforcing strict identity consistency — closes P0-09!).
+    /// Transition an obligation to `Unknown` ONLY if it is currently `Requested` or `InFlight`.
+    /// Returns `Ok(true)` if transitioned, `Ok(false)` if ALREADY `Unknown`/terminal (`CommittedUnconsumed`,
+    /// `Failed`, `Settled`), and propagates all other errors (`FencingRejected`, `IntegerOverflow`,
+    /// `NotFound`, `Sql`, or illegal state transitions such as `Reconciling`/`Compensating`/`Escalated`).
+    pub fn mark_unknown_if_in_flight(
+        &mut self,
+        instance_id: &str,
+        emitter_epoch: u64,
+        op_id: &OperationId,
+        note: &Val,
+        timestamp_ms: u64,
+    ) -> Result<bool, LedgerError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cur_epoch = check_epoch_exact_tx(&tx, instance_id, emitter_epoch)?;
+        let op_key = op_id.canonical_key();
+        let prev_json: Option<String> = tx
+            .query_row(
+                "SELECT state_json FROM obligations WHERE instance_id = ?1 AND op_key = ?2",
+                params![instance_id, op_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prev_json = prev_json.ok_or_else(|| LedgerError::NotFound(op_key.clone()))?;
+        let prev_state: ObligationState = serde_json::from_str(&prev_json)?;
+        match prev_state {
+            ObligationState::Requested | ObligationState::InFlight => {
+                transition_obligation_in_tx(
+                    &tx,
+                    instance_id,
+                    cur_epoch,
+                    op_id,
+                    ObligationState::Unknown,
+                    note,
+                    timestamp_ms,
+                )?;
+                refresh_obligation_hash_tx(&tx, instance_id)?;
+                tx.commit()?;
+                Ok(true)
+            }
+            ObligationState::Unknown
+            | ObligationState::CommittedUnconsumed
+            | ObligationState::Failed
+            | ObligationState::Settled => Ok(false),
+            other => Err(LedgerError::InvalidTransition(format!(
+                "Cannot mark `{op_key}` Unknown from non-in-flight state {other:?}"
+            ))),
+        }
+    }
+
+    /// Record a narrowed public external fact (enforcing strict identity consistency — closes P0-09 & P1-02!).
     #[allow(clippy::too_many_arguments)]
     pub fn record_public_fact(
         &mut self,
@@ -782,6 +833,18 @@ impl Ledger {
                 )));
             }
         }
+        // Normalize & validate `PreFetchedEvidence` using the single shared `PrefetchedFact`
+        // contract so reconciliation and L4 always observe identical facts (closes P1-02!).
+        let normalized_effect: Option<EffectId> = if kind == PublicFactKind::PreFetchedEvidence {
+            let pf = extract_prefetched_fact(op_id, effect_id, payload).ok_or_else(|| {
+                LedgerError::InvalidTransition(
+                    "PREFETCH_FACT_INVALID: PreFetchedEvidence requires consistent effect/op identity, item_key, and boolean committed".to_string(),
+                )
+            })?;
+            Some(pf.effect_id)
+        } else {
+            effect_id.cloned()
+        };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -792,7 +855,7 @@ impl Ledger {
             instance_id,
             None,
             op_id,
-            effect_id,
+            normalized_effect.as_ref(),
             &ev_type,
             None,
             payload,
@@ -887,20 +950,41 @@ pub(super) fn has_reconciliation_evidence_tx(
             continue;
         }
         let payload: Val = serde_json::from_str(&payload_json)?;
-        // Strict identity matching by event type (closes P0-02 & P0-09!):
+        // Strict identity matching by event type (closes P0-02, P0-09, and P1-02!):
+        // - `PreFetchedEvidence` uses the exact same `extract_prefetched_fact` parser as L4.
         // - For attempt/operation-bound receipts (`ReceiptCommitted`, `ReceiptConflict`,
         //   `ReadOnlyRecorded`, `ApprovalResolved`), the ledger-bound `operation_id` is authoritative;
         //   arbitrary remote service payload fields (e.g. `payload.item_key`) MUST NEVER suppress
         //   monotonic positive/conflict receipt evidence!
-        // - Only `PreFetchedEvidence` (and operation-less evidence) validates `payload.item_key`.
+        if et == JournalEventType::PreFetchedEvidence {
+            let parsed_op: Option<OperationId> = match ev_op_json.as_deref() {
+                Some(s) => Some(serde_json::from_str(s)?),
+                None => None,
+            };
+            let parsed_eff = ev_eff.as_deref().map(|s| EffectId(s.to_string()));
+            let Some(pf) = extract_prefetched_fact(parsed_op.as_ref(), parsed_eff.as_ref(), &payload)
+            else {
+                continue;
+            };
+            if pf.effect_id.0 != op_id.namespace || pf.item_key != op_id.business_key {
+                continue;
+            }
+            if pf.committed {
+                ever_positive = true;
+            }
+            if seq >= min_seq {
+                saw_any_since_min = true;
+                saw_explicit_resolution_since_min = true;
+                if pf.committed {
+                    saw_positive_since_min = true;
+                } else {
+                    saw_negative_since_min = true;
+                }
+            }
+            continue;
+        }
         let item_ok = match ev_op_json.as_deref() {
-            Some(_) => match et {
-                JournalEventType::PreFetchedEvidence => payload
-                    .get_field("item_key")
-                    .and_then(Val::as_str)
-                    .is_none_or(|k| k == op_id.business_key.as_str()),
-                _ => true,
-            },
+            Some(_) => true,
             None => {
                 payload.get_field("item_key").and_then(Val::as_str)
                     == Some(op_id.business_key.as_str())
@@ -916,22 +1000,7 @@ pub(super) fn has_reconciliation_evidence_tx(
             JournalEventType::ReceiptConflict => {
                 ever_conflict = true;
             }
-            JournalEventType::PreFetchedEvidence => {
-                if let Some(committed) = payload.get_field("committed").and_then(Val::as_bool) {
-                    if committed {
-                        ever_positive = true;
-                    }
-                    if seq >= min_seq {
-                        saw_any_since_min = true;
-                        saw_explicit_resolution_since_min = true;
-                        if committed {
-                            saw_positive_since_min = true;
-                        } else {
-                            saw_negative_since_min = true;
-                        }
-                    }
-                }
-            }
+            JournalEventType::PreFetchedEvidence => unreachable!(),
             JournalEventType::ReadOnlyRecorded => {
                 // ONLY explicit boolean commit conclusions (`ResultOk(Bool(true|false))`) count as
                 // reconciliation evidence! `ResultOk(Unit)` or `ResultErr(_)` NEVER settles! (Closes P0!)

@@ -727,4 +727,3 @@ fn match_const_pat(pat: &Pat, val: &Val) -> Option<Option<(String, Val)>> {
         _ => None,
     }
 }
-

@@ -130,10 +130,12 @@ fn handle_notification(
             if let Ok(p) = serde_json::from_value::<DidChangeTextDocumentParams>(not.params) {
                 let uri = p.text_document.uri;
                 let incoming_ver = p.text_document.version;
-                // Reject stale document versions so old edits never overwrite newer text (P1-06).
-                if let Some(existing) = docs.get(&uri)
-                    && incoming_ver <= existing.version
-                {
+                // Ignore `didChange` for documents that are not open (never resurrect closed docs!),
+                // and reject stale versions so old edits never overwrite newer text (P1-06 & P2-01).
+                let Some(existing) = docs.get(&uri) else {
+                    return Ok(());
+                };
+                if incoming_ver <= existing.version {
                     return Ok(());
                 }
                 // Server advertises Full sync (`change: 1`): reject ranged partial fragments (P1-06).

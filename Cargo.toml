@@ -6,7 +6,8 @@ description = "Mneme: Durable Interaction, Epistemic Fulfillment Conservation & 
 license = "MIT"
 
 [features]
-default = ["symbolic-l4", "worker-process", "lsp", "demos"]
+default = ["cli"]
+cli = ["dep:lexopt", "symbolic-l4", "worker-process", "lsp", "demos"]
 symbolic-l4 = ["dep:oxidd"]
 worker-process = ["dep:process-wrap"]
 lsp = ["dep:lsp-server"]
@@ -15,11 +16,65 @@ demos = []
 [[bin]]
 name = "mneme"
 path = "src/main.rs"
-required-features = ["symbolic-l4", "worker-process", "lsp", "demos"]
+required-features = ["cli"]
+
+[[test]]
+name = "core_no_default_features"
+path = "tests/core_no_default_features.rs"
+
+[[test]]
+name = "m1_adversarial_suite"
+path = "tests/m1_adversarial_suite.rs"
+required-features = ["demos"]
+
+[[test]]
+name = "m2_worker_and_wal"
+path = "tests/m2_worker_and_wal.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m3_proptest_and_redteam_regressions"
+path = "tests/m3_proptest_and_redteam_regressions.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m3_symbolic_and_agent_cli"
+path = "tests/m3_symbolic_and_agent_cli.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m4_codex_redteam_regressions"
+path = "tests/m4_codex_redteam_regressions.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m4_surface_syntax"
+path = "tests/m4_surface_syntax.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m5_codex_audit_regressions"
+path = "tests/m5_codex_audit_regressions.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m5_lsp_and_schema"
+path = "tests/m5_lsp_and_schema.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "m5_polyglot_workers_and_eval"
+path = "tests/m5_polyglot_workers_and_eval.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "wave0_p0_regressions"
+path = "tests/wave0_p0_regressions.rs"
+required-features = ["cli"]
 
 [dependencies]
 blake3 = "1.8"
-lexopt = "0.3"
+lexopt = { version = "0.3", optional = true }
 lsp-server = { version = "0.10", optional = true }
 oxidd = { version = "0.13", default-features = false, features = ["manager-index", "bcdd", "apply-cache-direct-mapped"], optional = true }
 process-wrap = { version = "11.1", default-features = false, features = ["std", "job-object", "process-group", "kill-on-drop"], optional = true }

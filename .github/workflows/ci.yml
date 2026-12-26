@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-test:
+    name: Test (${{ matrix.os }})
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Clippy (minimal no-default-features, all targets)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Test (minimal no-default-features)
+        run: cargo test --locked --no-default-features
+
+      - name: Clippy (all targets, default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (full suite incl. Python & TypeScript workers)
+        run: cargo test --locked
+
+      - name: Test (--all-features)
+        run: cargo test --locked --all-features
+
+  feature-matrix-and-sdks:
+    name: Feature Matrix & SDK Lint
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify all 16 Cargo feature combinations compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          FEATURES=(symbolic-l4 worker-process lsp demos)
+          for mask in $(seq 0 15); do
+            combo=()
+            for i in 0 1 2 3; do
+              if (( (mask >> i) & 1 )); then
+                combo+=("${FEATURES[$i]}")
+              fi
+            done
+            if [ ${#combo[@]} -eq 0 ]; then
+              echo "=== check: --no-default-features ==="
+              cargo check --locked --no-default-features --all-targets
+            else
+              joined=$(IFS=,; echo "${combo[*]}")
+              echo "=== check: --no-default-features --features $joined ==="
+              cargo check --locked --no-default-features --features "$joined" --all-targets
+            fi
+          done
+
+      - name: Setup Python & Ruff
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint Python SDK (ruff)
+        run: |
+          pip install --quiet ruff
+          ruff check sdk/python/
+          ruff format --check sdk/python/
+
+      - name: Setup Bun & TypeScript checks
+        uses: oven-sh/setup-bun@v2
+
+      - name: Check TypeScript SDK (tsc & biome)
+        run: |
+          bunx tsc -p sdk/typescript/tsconfig.json --noEmit
+          bunx @biomejs/biome check sdk/typescript/

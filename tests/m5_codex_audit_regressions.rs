@@ -9,6 +9,9 @@
 //! 7. Strict `lexopt` CLI duplicate flags, swallowed flags, attached `--out=-x`, `bench-wal` overflow cap, `demo-m1 --compact` (P1-15, P1-16, P2-03)
 //! 8. Eval harness typed per-probe checks & positive controls (P0-07, P0-08, P2-05)
 
+mod common;
+
+use common::{path_to_file_url, probe_python_runtime, probe_ts_runtimes};
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use mneme::ir::{ArtifactId, AttemptId, EffectId, OperationId, Program, Val};
 use mneme::ledger::Ledger;
@@ -331,7 +334,8 @@ print("PY_AUDIT_OK")
         py_dir = py.to_str().expect("ok")
     );
 
-    let out = Command::new("python")
+    let py_bin = probe_python_runtime().expect("Python 3.10+ required");
+    let out = Command::new(&py_bin)
         .args(["-c", &script])
         .output()
         .expect("run python audit");
@@ -349,7 +353,7 @@ fn codex_m5_typescript_sdk_exact_int64_dedup_concurrency_cancel_and_truthful_rec
         .join("sdk")
         .join("typescript")
         .join("mneme_worker.ts");
-    let ts_url = ts_mod.to_str().expect("ok").replace('\\', "/");
+    let ts_url = path_to_file_url(&ts_mod);
     let script = format!(
         r#"
 import {{
@@ -410,15 +414,7 @@ console.log("TS_UNIT_OK");
 "#
     );
 
-    let ts_runtimes: Vec<&str> = ["bun", "node"]
-        .into_iter()
-        .filter(|rt| {
-            Command::new(rt)
-                .args(["-e", "const x: number = 1; if (x !== 1) process.exit(1);"])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
-        .collect();
+    let ts_runtimes = probe_ts_runtimes();
     assert!(!ts_runtimes.is_empty(), "Bun or Node 22.18+ required");
 
     for rt in &ts_runtimes {
@@ -450,7 +446,7 @@ w.register("ok", (ctx) => {{
 await w.serveForever();
 "#
     );
-    let mut child = Command::new(ts_runtimes[0])
+    let mut child = Command::new(&ts_runtimes[0])
         .args(["-e", &live_script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1041,7 +1037,8 @@ print("PY_RECHECK_OK")
         py_dir = py_dir.to_str().expect("py"),
         hashes_json = hashes_json,
     );
-    let py_out = Command::new("python").args(["-c", &py_script]).output().expect("py recheck");
+    let py_bin = probe_python_runtime().expect("Python 3.10+ required");
+    let py_out = Command::new(&py_bin).args(["-c", &py_script]).output().expect("py recheck");
     assert!(
         py_out.status.success() && String::from_utf8_lossy(&py_out.stdout).contains("PY_RECHECK_OK"),
         "py recheck failed:\nstdout={}\nstderr={}",
@@ -1054,16 +1051,8 @@ print("PY_RECHECK_OK")
         .join("sdk")
         .join("typescript")
         .join("mneme_worker.ts");
-    let ts_url = ts_mod.to_str().expect("ts").replace('\\', "/");
-    let ts_runtimes: Vec<&str> = ["bun", "node"]
-        .into_iter()
-        .filter(|rt| {
-            Command::new(rt)
-                .args(["-e", "const x: number = 1; if (x !== 1) process.exit(1);"])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
-        .collect();
+    let ts_url = path_to_file_url(&ts_mod);
+    let ts_runtimes = probe_ts_runtimes();
     assert!(!ts_runtimes.is_empty(), "need Bun or Node 22.18+");
     for rt in &ts_runtimes {
         let ts_script = format!(
@@ -1546,7 +1535,7 @@ print("PY_SURR_OK")
 "#,
         py_dir = py_dir.to_str().expect("py")
     );
-    let py_s_out = Command::new("python").args(["-c", &py_surr]).output().expect("py surr");
+    let py_s_out = Command::new(&py_bin).args(["-c", &py_surr]).output().expect("py surr");
     assert!(
         py_s_out.status.success() && String::from_utf8_lossy(&py_s_out.stdout).contains("PY_SURR_OK"),
         "py lone surrogate failed:\nstdout={}\nstderr={}",
@@ -1567,7 +1556,7 @@ w.register("ok", () => valInt(7));
 await w.serveForever();
 "#
     );
-    let mut ts_c = Command::new(ts_runtimes[0])
+    let mut ts_c = Command::new(&ts_runtimes[0])
         .args(["-e", &ts_null_proto])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

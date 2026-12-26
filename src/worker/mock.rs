@@ -293,4 +293,3 @@ fn write_ndjson(stdout: &mut std::io::Stdout, msg: &WorkerMessage) -> Result<(),
     stdout.flush().map_err(|e| WorkerError::Io(e.to_string()))?;
     Ok(())
 }
-

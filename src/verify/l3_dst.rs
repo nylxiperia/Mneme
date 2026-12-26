@@ -9,8 +9,9 @@ use crate::ledger::{
 };
 use crate::machine::{Machine, MachineError};
 use crate::sim::{
-    FaultTarget, SimHandler, SimWorld, attempt_zombie_new_action, check_at_most_once_oracle,
-    check_cancel_refund_oracle, check_duplicate_refund_oracle, check_fencing_oracle,
+    FaultTarget, MAX_SIM_CLOCK_MS, SimHandler, SimWorld, attempt_zombie_new_action,
+    check_at_most_once_oracle, check_cancel_refund_oracle, check_duplicate_refund_oracle,
+    check_fencing_oracle,
 };
 use crate::verify::types::{EvidenceLevel, LayerVerdict};
 use std::collections::BTreeMap;
@@ -160,19 +161,23 @@ pub(super) fn check_l3_frozen_safety(
                     .filter(|o| o.effect_id == *effect && o.state.is_unsettled())
                 {
                     scenarios_run += 1;
-                    if let Err(ce) =
-                        run_real_ttl_expiry_sim(&mut clone_sim_ledger, new_prog, bundle, ob, effect)
-                    {
-                        return (
-                            LayerVerdict {
-                                layer: "L3_FrozenSafety".to_string(),
-                                evidence: EvidenceLevel::Incompatible {
-                                    reason: ce[0].clone(),
+                    match run_real_ttl_expiry_sim(&mut clone_sim_ledger, new_prog, bundle, ob, effect) {
+                        Ok(()) => {}
+                        Err(L3Failure::Violation(ce)) => {
+                            return (
+                                LayerVerdict {
+                                    layer: "L3_FrozenSafety".to_string(),
+                                    evidence: EvidenceLevel::Incompatible {
+                                        reason: ce[0].clone(),
+                                    },
+                                    details: ce,
                                 },
-                                details: ce,
-                            },
-                            scenarios_run,
-                        );
+                                scenarios_run,
+                            );
+                        }
+                        Err(L3Failure::Uncovered(msg)) => {
+                            uncovered_notes.push(msg);
+                        }
                     }
                 }
             }
@@ -513,15 +518,15 @@ fn run_real_ttl_expiry_sim<F>(
     bundle: &SnapshotBundle,
     ob: &ObligationRecord,
     effect: &EffectId,
-) -> Result<(), Vec<String>>
+) -> Result<(), L3Failure>
 where
     F: FnMut() -> Result<Ledger, LedgerError>,
 {
     let Some(contract) = new_prog.contracts.get(effect) else {
-        return Err(vec![format!(
+        return Err(L3Failure::Violation(vec![format!(
             "L3_MISSING_CONTRACT: `{}` missing in new_prog",
             effect.0
-        )]);
+        )]));
     };
 
     let (is_auto_retry, auto_max_attempts, auto_backoff_ms) = match contract.delivery {
@@ -541,10 +546,10 @@ where
     // If new_prog dropped dedup to None while enabling AutoRetry, require reachable actionable recovery
     // (blocks the `None + AutoRetry + empty no-op recovery` bypass; closes P0-5!).
     if matches!(contract.dedup, DedupGuarantee::None) && is_auto_retry && !has_actionable_recovery {
-        return Err(vec![format!(
+        return Err(L3Failure::Violation(vec![format!(
             "L3_EXPIRED_DEDUP_RETRY: effect `{}` downgraded dedup to None while AutoRetry is enabled without actionable reconciliation recovery",
             effect.0
-        )]);
+        )]));
     }
 
     // If neither AutoRetry nor on_unknown_recovery is active, nothing retries automatically on Unknown.
@@ -559,19 +564,50 @@ where
         DedupGuarantee::Transactional { .. } => None,
         DedupGuarantee::None => Some(0),
     };
-    let expires_at = ob.dedup_expires_ms.or_else(|| {
-        ttl_ms.map(|t| ob.created_ms.saturating_add(t))
-    });
+    let expires_at = match ob.dedup_expires_ms {
+        Some(exp) => Some(exp),
+        None => match ttl_ms {
+            Some(t) => match ob.created_ms.checked_add(t) {
+                Some(sum) if sum <= MAX_SIM_CLOCK_MS => Some(sum),
+                _ => {
+                    return Err(L3Failure::Uncovered(format!(
+                        "L3_TTL_CLOCK_OUT_OF_RANGE: obligation `{}` expiry exceeds representable SQLite clock ({MAX_SIM_CLOCK_MS}ms)",
+                        ob.operation_id.business_key
+                    )));
+                }
+            },
+            None => None,
+        },
+    };
 
-    // Test clock points: pre-TTL (when TTL > 0) AND strictly post-TTL!
+    // Test clock points: pre-TTL (when TTL > 0) AND strictly post-TTL within representable clock!
     let mut probe_clocks: Vec<(&str, u64)> = Vec::new();
     if let Some(exp) = expires_at {
-        if exp > ob.created_ms.saturating_add(1) {
-            probe_clocks.push(("pre_ttl", ob.created_ms.saturating_add(1)));
+        if let Some(pre) = ob.created_ms.checked_add(1)
+            && exp > pre
+            && pre <= MAX_SIM_CLOCK_MS
+        {
+            probe_clocks.push(("pre_ttl", pre));
         }
-        probe_clocks.push(("post_ttl", exp.saturating_add(1_000)));
+        let Some(post) = exp.checked_add(1_000).filter(|&t| t <= MAX_SIM_CLOCK_MS) else {
+            return Err(L3Failure::Uncovered(format!(
+                "L3_TTL_CLOCK_OUT_OF_RANGE: post-TTL probe for `{}` exceeds representable SQLite clock ({MAX_SIM_CLOCK_MS}ms)",
+                ob.operation_id.business_key
+            )));
+        };
+        probe_clocks.push(("post_ttl", post));
     } else {
-        probe_clocks.push(("post_recovery", ob.created_ms.saturating_add(1_000)));
+        let Some(post) = ob
+            .created_ms
+            .checked_add(1_000)
+            .filter(|&t| t <= MAX_SIM_CLOCK_MS)
+        else {
+            return Err(L3Failure::Uncovered(format!(
+                "L3_TTL_CLOCK_OUT_OF_RANGE: recovery probe for `{}` exceeds representable SQLite clock ({MAX_SIM_CLOCK_MS}ms)",
+                ob.operation_id.business_key
+            )));
+        };
+        probe_clocks.push(("post_recovery", post));
     }
 
     let instance_id = &bundle.snapshot.instance_id;
@@ -579,7 +615,7 @@ where
 
     for (phase, target_now) in probe_clocks {
         let mut sim_ledger = clone_sim_ledger()
-            .map_err(|e| vec![format!("L3_TTL_CLONE_ERROR: {e:?}")])?;
+            .map_err(|e| L3Failure::Violation(vec![format!("L3_TTL_CLONE_ERROR: {e:?}")]))?;
 
         let mut world = SimWorld::new(ob.created_ms);
         for q in &new_prog.retained_queries {
@@ -630,8 +666,15 @@ where
         let mut matched_reconcile_query = false;
         let mut queries_issued = 0usize;
         for attempt_idx in attempt_indices {
-            let attempt_now =
-                base_phase_now.saturating_add(attempt_idx.saturating_mul(auto_backoff_ms));
+            let Some(attempt_now) = attempt_idx
+                .checked_mul(auto_backoff_ms)
+                .and_then(|d| base_phase_now.checked_add(d))
+                .filter(|&t| t <= MAX_SIM_CLOCK_MS)
+            else {
+                return Err(L3Failure::Uncovered(format!(
+                    "L3_TTL_CLOCK_OUT_OF_RANGE ({phase}): backoff attempt #{attempt_idx} exceeds representable SQLite clock ({MAX_SIM_CLOCK_MS}ms)"
+                )));
+            };
             if attempt_now > world.now_ms {
                 world.advance_clock(attempt_now - world.now_ms);
             }
@@ -677,7 +720,7 @@ where
                         || msg.contains("BLIND_RETRY_NO_DEDUP_KEY")
                         || msg.contains("RETRY_DEDUP_KEY_MISMATCH") =>
                 {
-                    return Err(vec![
+                    return Err(L3Failure::Violation(vec![
                         format!(
                             "L3_EXPIRED_DEDUP_RETRY ({phase}): blind post-TTL retry blocked by ledger guard: {msg}"
                         ),
@@ -685,10 +728,12 @@ where
                             "  clock_jumped_to={}ms (orig_dedup_expires={:?}ms)",
                             world.now_ms, expires_at
                         ),
-                    ]);
+                    ]));
                 }
                 Err(e) => {
-                    return Err(vec![format!("L3_TTL_RECOVERY_EXEC_ERROR ({phase}): {e:?}")]);
+                    return Err(L3Failure::Violation(vec![format!(
+                        "L3_TTL_RECOVERY_EXEC_ERROR ({phase}): {e:?}"
+                    )]));
                 }
             }
 
@@ -720,10 +765,10 @@ where
                 .and_then(|v| v.into_iter().find(|o| o.operation_id == ob.operation_id));
             let escalated = post_ob.is_some_and(|o| matches!(o.state, crate::ledger::ObligationState::Escalated { .. }));
             if !escalated {
-                return Err(vec![format!(
+                return Err(L3Failure::Violation(vec![format!(
                     "L3_EXPIRED_DEDUP_RETRY ({phase}): DedupGuarantee::None + AutoRetry recovery neither issued target reconcile query nor escalated `{}`",
                     ob.operation_id.business_key
-                )]);
+                )]));
             }
         }
 
@@ -753,7 +798,7 @@ where
                     log.deduplicated
                 ));
             }
-            return Err(trace);
+            return Err(L3Failure::Violation(trace));
         }
     }
     Ok(())

@@ -4,6 +4,9 @@
 //!   SQLite WAL `Ledger`, `BlobStore`, and `verify_worker_idempotency_conformance`!
 //! - Empirical Agent-Oriented Language Eval Harness (`mneme eval-bench`) verification.
 
+mod common;
+
+use common::{probe_python_runtime, probe_ts_runtimes};
 use mneme::blob::BlobStore;
 use mneme::ir::{ArtifactId, EffectId, OperationId, Val};
 use mneme::ledger::Ledger;
@@ -18,33 +21,6 @@ fn mneme_exe() -> PathBuf {
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn probe_ts_runtimes() -> Vec<String> {
-    let mut found = Vec::new();
-    for rt in ["bun", "node"] {
-        if Command::new(rt)
-            .args(["-e", "const x: number = 1; if (x !== 1) process.exit(1);"])
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            found.push(rt.to_string());
-        }
-    }
-    found
-}
-
-fn probe_python_runtime() -> Option<String> {
-    for c in ["python", "python3"] {
-        if Command::new(c)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-        {
-            return Some(c.to_string());
-        }
-    }
-    None
 }
 
 fn run_polyglot_worker_suite(

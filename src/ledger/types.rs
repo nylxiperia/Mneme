@@ -352,6 +352,7 @@ pub enum LedgerError {
     },
     UnknownAttempt(String),
     InvalidTransition(String),
+    IntegerOverflow(String),
     SnapshotConflict(String),
 }
 
@@ -379,6 +380,7 @@ impl std::fmt::Display for LedgerError {
             ),
             LedgerError::UnknownAttempt(id) => write!(f, "unknown attempt `{id}`"),
             LedgerError::InvalidTransition(m) => write!(f, "invalid transition: {m}"),
+            LedgerError::IntegerOverflow(m) => write!(f, "integer overflow: {m}"),
             LedgerError::SnapshotConflict(m) => write!(f, "snapshot conflict: {m}"),
         }
     }
@@ -388,10 +390,49 @@ impl std::error::Error for LedgerError {}
 
 pub(crate) fn checked_sql_i64(field: &str, v: u64) -> Result<i64, LedgerError> {
     i64::try_from(v).map_err(|_| {
-        LedgerError::InvalidTransition(format!(
+        LedgerError::IntegerOverflow(format!(
             "SQLITE_I64_OVERFLOW: `{field}` value {v} exceeds i64::MAX ({})",
             i64::MAX
         ))
+    })
+}
+
+/// Canonical normalized pre-fetched epistemic fact shared by write validation,
+/// reconciliation scanning, and L4 epistemic reduction (closes P1-02!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrefetchedFact {
+    pub effect_id: EffectId,
+    pub item_key: String,
+    pub committed: bool,
+}
+
+/// Parse and validate a `PreFetchedEvidence` record using one canonical identity rule:
+/// - `effect_id` and `op_id.namespace` must agree if both are present; at least one must exist.
+/// - `payload.item_key` and `op_id.business_key` must agree if both are present; at least one must exist.
+/// - `payload.committed` must be a boolean.
+pub(crate) fn extract_prefetched_fact(
+    op_id: Option<&OperationId>,
+    effect_id: Option<&EffectId>,
+    payload: &Val,
+) -> Option<PrefetchedFact> {
+    let resolved_effect = match (effect_id, op_id) {
+        (Some(e), Some(op)) if e.0 != op.namespace => return None,
+        (Some(e), _) => e.clone(),
+        (None, Some(op)) => EffectId(op.namespace.clone()),
+        (None, None) => return None,
+    };
+    let payload_item = payload.get_field("item_key").and_then(Val::as_str);
+    let resolved_item = match (payload_item, op_id) {
+        (Some(k), Some(op)) if k != op.business_key => return None,
+        (Some(k), _) => k.to_string(),
+        (None, Some(op)) => op.business_key.clone(),
+        (None, None) => return None,
+    };
+    let committed = payload.get_field("committed").and_then(Val::as_bool)?;
+    Some(PrefetchedFact {
+        effect_id: resolved_effect,
+        item_key: resolved_item,
+        committed,
     })
 }
 

@@ -7,7 +7,7 @@
 ## Architecture (M1–M5)
 
 - **Surface Syntax (`.mn`) & Lossless CST** (`src/syntax/`): `rowan`-backed lexer, recursive-descent + Pratt parser, AST lowering, and canonical idempotent formatter (`mneme check`, `mneme fmt`, `mneme emit-ir`).
-- **Typed ANF Core IR & Fuel-Bounded Deterministic Interpreter** (`src/ir.rs`, `src/machine.rs`): Pure value semantics, dedicated 3-way external `Outcome<T, E>` (forbidding `?` or wildcards from swallowing `Unknown`), flow-sensitive static validation, and unified causal replay (`ReplayHandler`).
+- **Typed ANF Core IR & Fuel-Bounded Deterministic Interpreter** (`src/ir/`, `src/machine/`): Pure value semantics, dedicated 3-way external `Outcome<T, E>` (forbidding `?` or wildcards from swallowing `Unknown`), flow-sensitive static validation (`src/ir/validate.rs`), reachability analysis (`src/ir/reachability.rs`), and unified causal replay (`src/machine/replay.rs`).
 - **SQLite WAL Durable Ledger & Ticket-Authorized Fencing CAS** (`src/ledger/`): Append-only journal, atomic obligation state machine, outbox & group commit (`apply_batch_with_savepoints`), approvals/streams, and strict zero-mutation read-only snapshot capture (`open_existing_read_only`).
 - **L0–L4 Cross-Version Takeover Verifier & Symbolic Engine** (`src/verify/`, `src/symbolic_l4.rs`, `src/sim.rs`):
   - **L0/L1**: Static validation, cumulative frozen vow verification, and causal replay compatibility.
@@ -15,15 +15,43 @@
   - **L3**: Deterministic Fault Simulation (DST) against independent external-world oracles.
   - **L4**: **Epistemic Fulfillment Conservation** (2-World Observational Indistinguishability + Minimal Pre-Fetch Witness Synthesis) via dual exact Bitmask (`N <= 16`) and `oxidd` BCDD Symbolic CEGAR (`N <= 256`) engines.
 - **LSP Server & Draft 2020-12 Schema Exporter** (`src/lsp/`, `src/schema.rs`): Pure-sync `lsp-server` stdio LSP (`mneme lsp`) with `mneme/verifyTakeover`, plus `mneme schema`.
-- **Content-Addressed BlobStore & Polyglot Worker Protocol** (`src/blob.rs`, `src/worker.rs`, `sdk/python/`, `sdk/typescript/`): Bounded-line NDJSON stdio workers with process-tree isolation (`process-wrap`), idempotency conformance checking, and Python + TypeScript SDKs.
+- **Content-Addressed BlobStore & Polyglot Worker Protocol** (`src/blob.rs`, `src/worker/`, `sdk/python/`, `sdk/typescript/`): Bounded-line NDJSON stdio workers (`src/worker/stdio.rs`), unconditional bounded fan-out coordinator (`src/worker/fanout.rs`), built-in reference mock (`src/worker/mock.rs`), idempotency conformance checking, and Python + TypeScript SDKs.
+
+## Prerequisites
+
+- **Rust** (Edition 2024, stable toolchain with `cargo` & `clippy`) — required for all core builds and Rust tests.
+- **Python 3.10+** (`python3` or `python`) — required for the polyglot Python Worker SDK integration tests (`m5_polyglot_workers_and_eval`, `m5_codex_audit_regressions`).
+- **Bun** or **Node.js 22.18+** (native TypeScript type-stripping) — required for the polyglot TypeScript Worker SDK integration tests.
+
+## Cargo Features
+
+Default features enable the full CLI, LSP, symbolic L4 engine, process-isolated worker client, and built-in benchmarks/demos:
+
+| Feature | Default | Enables |
+| --- | :---: | --- |
+| `cli` | ✓ | `mneme` CLI binary (`lexopt`) + `symbolic-l4` + `worker-process` + `lsp` + `demos` |
+| `symbolic-l4` | via `cli` | `oxidd` BCDD symbolic L4 engine (`src/symbolic_l4.rs`, up to `N <= 256`) |
+| `worker-process` | via `cli` | `process-wrap` JobObject / ProcessGroup stdio worker client (`src/worker/stdio.rs`) |
+| `lsp` | via `cli` | `lsp-server` stdio LSP server (`src/lsp/`) |
+| `demos` | via `cli` | Built-in scenarios, WAL benchmarks, and empirical eval harness (`scenarios`, `bench`, `eval_harness`) |
+
+Disabling all default features (`--no-default-features`) builds the minimal core library (`.mn` syntax, IR, deterministic interpreter, SQLite WAL ledger, `BlobStore`, L0–L3 + Bitmask L4 verifier, `fanout`, and `schema`) with 60% fewer crates.
+
+## Testing Matrix
+
+```bash
+# Minimal core library (no optional features, no Python/TS required)
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --no-default-features
+
+# Full toolchain & test suite (requires Python 3.10+ and Bun or Node 22.18+)
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
 
 ## Quick Commands
 
 ```bash
-# Run full clippy & test suite (includes Rust, Python, and TypeScript worker integration tests)
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-
 # Check, format, and emit IR from .mn source
 cargo run --locked -- check <file.mn>
 cargo run --locked -- fmt <file.mn> [--write]
@@ -42,3 +70,7 @@ cargo run --locked -- demo-m1 --compact
 cargo run --locked -- eval-bench
 cargo run --locked -- bench-wal --tasks 200
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).

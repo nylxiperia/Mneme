@@ -99,16 +99,19 @@ pub struct SimWorld {
     pub faults: FaultSchedule,
 }
 
+/// Maximum timestamp representable in SQLite signed 64-bit integer columns (`i64::MAX`).
+pub const MAX_SIM_CLOCK_MS: u64 = i64::MAX as u64;
+
 impl SimWorld {
     pub fn new(start_ms: u64) -> Self {
         Self {
-            now_ms: start_ms,
+            now_ms: start_ms.min(MAX_SIM_CLOCK_MS),
             ..Self::default()
         }
     }
 
     pub fn advance_clock(&mut self, delta_ms: u64) {
-        self.now_ms = self.now_ms.saturating_add(delta_ms);
+        self.now_ms = self.now_ms.saturating_add(delta_ms).min(MAX_SIM_CLOCK_MS);
     }
 
     /// Record a fencing barrier at current external sequence: any subsequent external write with
@@ -661,7 +664,7 @@ impl<'a> InteractionHandler for SimHandler<'a> {
                     .get_field(key_field)
                     .and_then(Val::as_str)
                     .map(str::to_string),
-                Some(self.world.now_ms.saturating_add(*ttl_ms)),
+                Some(self.world.now_ms.saturating_add(*ttl_ms).min(MAX_SIM_CLOCK_MS)),
             ),
             DedupGuarantee::Transactional { .. } => (Some(op_id.business_key.clone()), None),
             DedupGuarantee::None => (None, None),
@@ -868,7 +871,7 @@ impl<'a> InteractionHandler for SimHandler<'a> {
                                     .get_field(key_field)
                                     .and_then(Val::as_str)
                                     .map(str::to_string),
-                                Some(self.world.now_ms.saturating_add(*ttl_ms)),
+                                Some(self.world.now_ms.saturating_add(*ttl_ms).min(MAX_SIM_CLOCK_MS)),
                             ),
                             DedupGuarantee::Transactional { .. } => (Some(comp_key), None),
                             DedupGuarantee::None => (None, None),
