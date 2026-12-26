@@ -1,0 +1,10 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.ruff_cache/
+__pycache__/
+*.py[cod]
+node_modules/
+
