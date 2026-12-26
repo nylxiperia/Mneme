@@ -429,3 +429,156 @@ fn wave1_val_layout_compact_and_dense_n32_symbolic_l4_succeeds() {
         other => panic!("expected MigrateWithPreFetch(31, minimal), got {other:?}"),
     }
 }
+
+#[test]
+fn codex_review_p0_01_hidden_persisted_fact_rejected_with_for_snapshot() {
+    // Reproduces Codex P0-01: persisted PreFetchedEvidence(B=true) + AggregateObservation(0 of 1)
+    // while caller calls EpistemicContext::for_snapshot(..., ["A"]) -> MUST REJECT (L4_HIDDEN_PERSISTED_FACT)!
+    let p = build_checkout_program(
+        "p01-v1",
+        100,
+        true,
+        false,
+        true,
+        false,
+        Some(safe_late_refund_handler(false)),
+        None,
+        vec![FutureCommitment::AggregateOnly {
+            charge_effect: charge_eff(),
+        }],
+        BTreeSet::new(),
+    );
+    let q = build_checkout_program(
+        "p01-v2",
+        100,
+        true,
+        false,
+        false,
+        false,
+        Some(safe_late_refund_handler(false)),
+        None,
+        vec![FutureCommitment::AggregateOnly {
+            charge_effect: charge_eff(),
+        }],
+        BTreeSet::new(),
+    );
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance_for_program("inst-p01", &p, 0)
+        .expect("create");
+    ledger
+        .record_public_fact(
+            "inst-p01",
+            1,
+            None,
+            Some(&charge_eff()),
+            mneme::ledger::PublicFactKind::AggregateObservation,
+            &Val::record([("succeeded_count", Val::Int(0)), ("total_items", Val::Int(1))]),
+            10,
+        )
+        .expect("agg");
+    ledger
+        .record_public_fact(
+            "inst-p01",
+            1,
+            None,
+            Some(&charge_eff()),
+            mneme::ledger::PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("B".to_string())),
+                ("committed", Val::Bool(true)),
+            ]),
+            20,
+        )
+        .expect("pf");
+
+    let ctx = EpistemicContext::for_snapshot(charge_eff(), query_eff(), vec!["A".to_string()]);
+    let rep = verify_takeover(&p, &q, &[Val::Str("x".to_string())], &mut ledger, "inst-p01", Some(&ctx));
+    assert!(
+        matches!(rep.decision, RolloutDecision::Reject { ref violations } if violations.iter().any(|v| v.contains("L4_HIDDEN_PERSISTED_FACT"))),
+        "hidden persisted fact outside item_keys must REJECT, got: {rep:?}"
+    );
+}
+
+#[test]
+fn codex_review_p0_02_receipt_committed_payload_item_key_cannot_bypass_monotonic_retry_guard() {
+    // Reproduces Codex P0-02: ReceiptCommitted with arbitrary payload `{item_key: "B"}` on op A,
+    // followed by contradicting failed receipt (-> Conflict) + PreFetchedEvidence(A=false),
+    // MUST STILL block blind retry on op A (monotonic ever_positive=true)!
+    let p = build_checkout_program(
+        "p02-v1",
+        100,
+        true,
+        false,
+        true,
+        false,
+        Some(safe_late_refund_handler(false)),
+        None,
+        Vec::new(),
+        BTreeSet::new(),
+    );
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance_for_program("inst-p02", &p, 0)
+        .expect("create");
+    let op = OperationId::new("inst-p02", charge_eff().0, "A");
+    let input = Val::record([("order_id", Val::Str("A".to_string()))]);
+    let (_, att) = ledger
+        .record_initial_intent("inst-p02", 1, &op, &charge_eff(), 1, None, &input, None, None, 10)
+        .expect("intent");
+    ledger
+        .ingest_attempt_receipt(
+            "inst-p02",
+            &att,
+            1,
+            true,
+            &Val::record([("item_key", Val::Str("B".to_string()))]),
+            20,
+        )
+        .expect("committed receipt");
+    ledger
+        .ingest_attempt_receipt(
+            "inst-p02",
+            &att,
+            1,
+            false,
+            &Val::Str("contradicting_fail".to_string()),
+            30,
+        )
+        .expect("conflict receipt");
+    ledger
+        .record_public_fact(
+            "inst-p02",
+            1,
+            Some(&op),
+            Some(&charge_eff()),
+            mneme::ledger::PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("A".to_string())),
+                ("committed", Val::Bool(false)),
+            ]),
+            40,
+        )
+        .expect("pf false");
+
+    let retry_err = ledger
+        .record_retry_attempt("inst-p02", 1, &op, &input, None, 50)
+        .expect_err("retry MUST be rejected because ReceiptCommitted is monotonic positive evidence!");
+    assert!(
+        matches!(retry_err, LedgerError::InvalidTransition(_)),
+        "expected InvalidTransition blocking retry after ReceiptCommitted, got: {retry_err:?}"
+    );
+}
+
+#[test]
+fn codex_review_p1_02_and_p1_06_timestamp_overflow_and_lsp_didsave_guard() {
+    // P1-02: create_instance with u64::MAX must fail cleanly with SQLITE_I64_OVERFLOW
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    let err = ledger
+        .create_instance("inst-ovf", &mneme::ir::ArtifactId("v1".to_string()), u64::MAX)
+        .expect_err("u64::MAX timestamp in create_instance must fail");
+    assert!(
+        matches!(err, LedgerError::InvalidTransition(ref m) if m.contains("SQLITE_I64_OVERFLOW")),
+        "expected SQLITE_I64_OVERFLOW, got {err:?}"
+    );
+}

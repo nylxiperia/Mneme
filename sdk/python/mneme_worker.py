@@ -879,13 +879,14 @@ class MnemeWorker:
                     raw_result = handler(ctx)
                 except WorkerFailedError as exc:
                     try:
+                        err_val = validate_val(exc.error_val)
                         self._send(
                             {
                                 "msg_type": "Failed",
                                 "attempt_id": ctx.attempt_id,
                                 "instance_id": ctx.instance_id,
                                 "emitter_epoch": ctx.fencing_epoch,
-                                "error": exc.error_val,
+                                "error": err_val,
                             }
                         )
                     except Exception as send_exc:  # noqa: BLE001
@@ -893,15 +894,26 @@ class MnemeWorker:
                             ctx.attempt_id,
                             ctx.instance_id,
                             ctx.fencing_epoch,
-                            f"FAILED_ENVELOPE_SEND_ERROR:{type(send_exc).__name__}:{send_exc}",
+                            f"FAILED_ENVELOPE_SEND_ERROR:{_safe_exc_text(send_exc)}",
                         )
                     continue
                 except WorkerUnknownError as exc:
+                    try:
+                        raw_reason = exc.reason
+                        reason_text = (
+                            raw_reason
+                            if isinstance(raw_reason, str)
+                            else str(raw_reason)
+                        )
+                    except Exception as attr_exc:  # noqa: BLE001
+                        reason_text = (
+                            f"UNKNOWN_ERROR_NO_REASON:{_safe_exc_text(attr_exc)}"
+                        )
                     self._send_bounded_unknown(
                         ctx.attempt_id,
                         ctx.instance_id,
                         ctx.fencing_epoch,
-                        _truncate_utf8(exc.reason, _MAX_FALLBACK_REASON_BYTES),
+                        _truncate_utf8(reason_text, _MAX_FALLBACK_REASON_BYTES),
                     )
                     continue
                 except Exception as exc:  # noqa: BLE001

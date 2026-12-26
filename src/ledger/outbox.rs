@@ -870,9 +870,12 @@ pub(super) fn alloc_attempt_id_tx(
     let cur: i64 = tx
         .prepare_cached("SELECT next_attempt_seq FROM instances WHERE instance_id = ?1")?
         .query_row(params![instance_id], |r| r.get(0))?;
-    let next = (cur + 1) as u64;
+    let next_i64 = cur.checked_add(1).ok_or_else(|| {
+        LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: next_attempt_seq overflow".to_string())
+    })?;
+    let next = next_i64 as u64;
     tx.prepare_cached("UPDATE instances SET next_attempt_seq = ?1 WHERE instance_id = ?2")?
-        .execute(params![next as i64, instance_id])?;
+        .execute(params![next_i64, instance_id])?;
     // Length-prefixed injective AttemptId encoding (eliminates cross-instance `a:b`+`c` vs `a`+`b:c` collisions!)
     Ok(AttemptId(format!(
         "att:{}:{}:{}:{}:{next}",
@@ -896,10 +899,15 @@ pub(super) fn append_event_tx(
     emitter_epoch: u64,
     timestamp_ms: u64,
 ) -> Result<u64, LedgerError> {
+    let epoch_i64 = checked_sql_i64("emitter_epoch", emitter_epoch)?;
+    let ts_i64 = checked_sql_i64("timestamp_ms", timestamp_ms)?;
     let cur_seq: i64 = tx
         .prepare_cached("SELECT journal_seq FROM instances WHERE instance_id = ?1")?
         .query_row(params![instance_id], |r| r.get(0))?;
-    let next_seq = (cur_seq + 1) as u64;
+    let next_seq_i64 = cur_seq.checked_add(1).ok_or_else(|| {
+        LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: journal_seq overflow".to_string())
+    })?;
+    let next_seq = next_seq_i64 as u64;
     let op_json = match op_id {
         Some(op) => Some(serde_json::to_string(op)?),
         None => None,
@@ -912,17 +920,17 @@ pub(super) fn append_event_tx(
     )?
     .execute(params![
         instance_id,
-        next_seq as i64,
+        next_seq_i64,
         attempt_id.map(|a| a.0.as_str()),
         op_json,
         effect_id.map(|e| e.0.as_str()),
         serde_json::to_string(event_type)?,
         input_digest,
         serde_json::to_string(payload)?,
-        emitter_epoch as i64,
-        timestamp_ms as i64,
+        epoch_i64,
+        ts_i64,
     ])?;
     tx.prepare_cached("UPDATE instances SET journal_seq = ?1 WHERE instance_id = ?2")?
-        .execute(params![next_seq as i64, instance_id])?;
+        .execute(params![next_seq_i64, instance_id])?;
     Ok(next_seq)
 }

@@ -887,14 +887,20 @@ pub(super) fn has_reconciliation_evidence_tx(
             continue;
         }
         let payload: Val = serde_json::from_str(&payload_json)?;
-        // Strict identity matching (closes P0-09!):
-        // - If the event carries an explicit `operation_id`, payload.item_key (if present) must match.
-        // - For operation-less evidence, require matching `payload.item_key`.
+        // Strict identity matching by event type (closes P0-02 & P0-09!):
+        // - For attempt/operation-bound receipts (`ReceiptCommitted`, `ReceiptConflict`,
+        //   `ReadOnlyRecorded`, `ApprovalResolved`), the ledger-bound `operation_id` is authoritative;
+        //   arbitrary remote service payload fields (e.g. `payload.item_key`) MUST NEVER suppress
+        //   monotonic positive/conflict receipt evidence!
+        // - Only `PreFetchedEvidence` (and operation-less evidence) validates `payload.item_key`.
         let item_ok = match ev_op_json.as_deref() {
-            Some(_) => payload
-                .get_field("item_key")
-                .and_then(Val::as_str)
-                .is_none_or(|k| k == op_id.business_key.as_str()),
+            Some(_) => match et {
+                JournalEventType::PreFetchedEvidence => payload
+                    .get_field("item_key")
+                    .and_then(Val::as_str)
+                    .is_none_or(|k| k == op_id.business_key.as_str()),
+                _ => true,
+            },
             None => {
                 payload.get_field("item_key").and_then(Val::as_str)
                     == Some(op_id.business_key.as_str())

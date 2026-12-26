@@ -105,6 +105,16 @@ pub(super) fn check_l4_epistemic(
     // Caller CANNOT inject unpersisted `exact_committed_count` or unpersisted `ledger_item_facts`!
     let (persisted_facts, persisted_agg, persisted_total_items) =
         persisted_epistemic_facts_with_total_from_events(&bundle.events, &ctx.target_effect);
+    for k in persisted_facts.keys() {
+        if !unique_keys.contains(k) {
+            return L4Outcome::InconsistentContext {
+                reason: format!(
+                    "L4_HIDDEN_PERSISTED_FACT: ledger persisted fact `{k}` for `{}` is missing from epistemic context item_keys",
+                    ctx.target_effect.0
+                ),
+            };
+        }
+    }
     if ctx.exact_committed_count.is_some() && persisted_agg != ctx.exact_committed_count {
         return L4Outcome::InconsistentContext {
             reason: format!(
@@ -732,6 +742,12 @@ pub fn solve_minimal_prefetch_hitting_set(
     candidates: &[usize],
     retains_aggregate: bool,
 ) -> HittingSetOutcome {
+    if candidates.len() > 64
+        || base_obs.iter().any(|&i| i >= 64)
+        || candidates.iter().any(|&i| i >= 64)
+    {
+        return HittingSetOutcome::BudgetExceeded;
+    }
     let include_count = retains_aggregate && ctx.exact_committed_count.is_some();
     let require_agg = has_aggregate_commitment(commitments);
     let rel_idxs = relevant_commitment_indices(ctx, commitments);

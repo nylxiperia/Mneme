@@ -341,7 +341,7 @@ impl StdioWorkerClient {
         let mut persisted_chunks = 0usize;
         let mut discarded_display_chunks = 0usize;
 
-        loop {
+        let loop_res: Result<(WorkerMessage, usize, usize), WorkerError> = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.send_cancel_best_effort(&WorkerMessage::CancelRequested {
@@ -349,15 +349,7 @@ impl StdioWorkerClient {
                     instance_id: req_instance_id.clone(),
                     emitter_epoch: req_epoch,
                 });
-                ledger.transition_obligation(
-                    &req_instance_id,
-                    req_epoch,
-                    &req_op_id,
-                    ObligationState::Unknown,
-                    &Val::Str("WORKER_DEADLINE_EXCEEDED".to_string()),
-                    now_ms,
-                )?;
-                return Err(WorkerError::Timeout);
+                break Err(WorkerError::Timeout);
             }
 
             let reply = match self.recv_timeout(remaining) {
@@ -368,27 +360,9 @@ impl StdioWorkerClient {
                         instance_id: req_instance_id.clone(),
                         emitter_epoch: req_epoch,
                     });
-                    ledger.transition_obligation(
-                        &req_instance_id,
-                        req_epoch,
-                        &req_op_id,
-                        ObligationState::Unknown,
-                        &Val::Str("WORKER_DEADLINE_EXCEEDED".to_string()),
-                        now_ms,
-                    )?;
-                    return Err(WorkerError::Timeout);
+                    break Err(WorkerError::Timeout);
                 }
-                Err(e) => {
-                    ledger.transition_obligation(
-                        &req_instance_id,
-                        req_epoch,
-                        &req_op_id,
-                        ObligationState::Unknown,
-                        &Val::Str(format!("WORKER_RECV_ERROR: {e:?}")),
-                        now_ms,
-                    )?;
-                    return Err(e);
-                }
+                Err(e) => break Err(e),
             };
 
             match reply {
@@ -407,25 +381,29 @@ impl StdioWorkerClient {
                         || correlation_id != req_attempt_id.0
                         || emitter_epoch != req_epoch
                     {
-                        return Err(WorkerError::Protocol(format!(
+                        break Err(WorkerError::Protocol(format!(
                             "EVENT_IDENTITY_MISMATCH: expected ({req_instance_id}, {}, epoch={req_epoch}), got ({instance_id}, {correlation_id}, epoch={emitter_epoch})",
                             req_attempt_id.0
                         )));
                     }
                     let stored_payload = if decision_bearing {
-                        let (spilled, _) = blobs
-                            .spill_and_pin_if_large(
-                                &payload,
-                                max_inline_bytes,
-                                86_400_000,
-                                &req_op_id.canonical_key(),
-                            )
-                            .map_err(|e| WorkerError::Io(format!("blob spill+pin stream: {e:?}")))?;
-                        spilled
+                        match blobs.spill_and_pin_if_large(
+                            &payload,
+                            max_inline_bytes,
+                            86_400_000,
+                            &req_op_id.canonical_key(),
+                        ) {
+                            Ok((spilled, _)) => spilled,
+                            Err(e) => {
+                                break Err(WorkerError::Io(format!(
+                                    "blob spill+pin stream: {e:?}"
+                                )));
+                            }
+                        }
                     } else {
                         payload
                     };
-                    let res = ledger.record_stream_chunk(
+                    let res = match ledger.record_stream_chunk(
                         &req_instance_id,
                         req_epoch,
                         &correlation_id,
@@ -436,7 +414,10 @@ impl StdioWorkerClient {
                         truncated,
                         &stored_payload,
                         now_ms,
-                    )?;
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => break Err(WorkerError::from(e)),
+                    };
                     if res.is_some() {
                         persisted_chunks += 1;
                     } else {
@@ -454,49 +435,67 @@ impl StdioWorkerClient {
                         || attempt_id != &req_attempt_id
                         || emitter_epoch != req_epoch
                     {
-                        return Err(WorkerError::Protocol(format!(
+                        break Err(WorkerError::Protocol(format!(
                             "REPLY_IDENTITY_MISMATCH: expected ({req_instance_id}, {}, epoch={req_epoch}), got ({instance_id}, {}, epoch={emitter_epoch})",
                             req_attempt_id.0, attempt_id.0
                         )));
                     }
                     // Verify integrity & exact byte length of every worker-returned BlobRef and pin to obligation (P1-11).
                     let op_key = req_op_id.canonical_key();
+                    let mut bad_blob: Option<WorkerError> = None;
                     for bref in blob_refs {
-                        let raw = blobs.get(bref).map_err(|e| {
-                            WorkerError::Protocol(format!(
-                                "INVALID_RESPONSE_BLOB_REF `{}`: {e:?}",
-                                bref.blake3
-                            ))
-                        })?;
+                        let raw = match blobs.get(bref) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                bad_blob = Some(WorkerError::Protocol(format!(
+                                    "INVALID_RESPONSE_BLOB_REF `{}`: {e:?}",
+                                    bref.blake3
+                                )));
+                                break;
+                            }
+                        };
                         if raw.len() as u64 != bref.len_bytes {
-                            return Err(WorkerError::Protocol(format!(
+                            bad_blob = Some(WorkerError::Protocol(format!(
                                 "INVALID_RESPONSE_BLOB_REF `{}`: len_bytes mismatch (claimed {}, actual {})",
                                 bref.blake3,
                                 bref.len_bytes,
                                 raw.len()
                             )));
+                            break;
                         }
-                        blobs.pin_to_obligation(&bref.blake3, &op_key).map_err(|e| {
-                            WorkerError::Io(format!("pin response blob `{}`: {e:?}", bref.blake3))
-                        })?;
+                        if let Err(e) = blobs.pin_to_obligation(&bref.blake3, &op_key) {
+                            bad_blob = Some(WorkerError::Io(format!(
+                                "pin response blob `{}`: {e:?}",
+                                bref.blake3
+                            )));
+                            break;
+                        }
                     }
-                    let (stored_output, _) = blobs
-                        .spill_and_pin_if_large(
-                            output,
-                            max_inline_bytes,
-                            86_400_000,
-                            &op_key,
-                        )
-                        .map_err(|e| WorkerError::Io(format!("blob spill+pin output: {e:?}")))?;
-                    let _ = ledger.ingest_attempt_receipt(
+                    if let Some(err) = bad_blob {
+                        break Err(err);
+                    }
+                    let stored_output = match blobs.spill_and_pin_if_large(
+                        output,
+                        max_inline_bytes,
+                        86_400_000,
+                        &op_key,
+                    ) {
+                        Ok((so, _)) => so,
+                        Err(e) => {
+                            break Err(WorkerError::Io(format!("blob spill+pin output: {e:?}")));
+                        }
+                    };
+                    if let Err(e) = ledger.ingest_attempt_receipt(
                         &req_instance_id,
                         &req_attempt_id,
                         req_epoch,
                         true,
                         &stored_output,
                         now_ms,
-                    )?;
-                    return Ok((reply, persisted_chunks, discarded_display_chunks));
+                    ) {
+                        break Err(WorkerError::from(e));
+                    }
+                    break Ok((reply, persisted_chunks, discarded_display_chunks));
                 }
                 WorkerMessage::Failed {
                     ref attempt_id,
@@ -508,20 +507,22 @@ impl StdioWorkerClient {
                         || attempt_id != &req_attempt_id
                         || emitter_epoch != req_epoch
                     {
-                        return Err(WorkerError::Protocol(format!(
+                        break Err(WorkerError::Protocol(format!(
                             "REPLY_IDENTITY_MISMATCH: expected ({req_instance_id}, {}, epoch={req_epoch}), got ({instance_id}, {}, epoch={emitter_epoch})",
                             req_attempt_id.0, attempt_id.0
                         )));
                     }
-                    let _ = ledger.ingest_attempt_receipt(
+                    if let Err(e) = ledger.ingest_attempt_receipt(
                         &req_instance_id,
                         &req_attempt_id,
                         req_epoch,
                         false,
                         error,
                         now_ms,
-                    )?;
-                    return Ok((reply, persisted_chunks, discarded_display_chunks));
+                    ) {
+                        break Err(WorkerError::from(e));
+                    }
+                    break Ok((reply, persisted_chunks, discarded_display_chunks));
                 }
                 WorkerMessage::Unknown {
                     ref attempt_id,
@@ -533,7 +534,7 @@ impl StdioWorkerClient {
                         || attempt_id != &req_attempt_id
                         || emitter_epoch != req_epoch
                     {
-                        return Err(WorkerError::Protocol(format!(
+                        break Err(WorkerError::Protocol(format!(
                             "REPLY_IDENTITY_MISMATCH: expected ({req_instance_id}, {}, epoch={req_epoch}), got ({instance_id}, {}, epoch={emitter_epoch})",
                             req_attempt_id.0, attempt_id.0
                         )));
@@ -550,12 +551,35 @@ impl StdioWorkerClient {
                     return Ok((reply, persisted_chunks, discarded_display_chunks));
                 }
                 other => {
-                    return Err(WorkerError::Protocol(format!(
+                    break Err(WorkerError::Protocol(format!(
                         "unexpected worker reply: {other:?}"
                     )));
                 }
             }
+        };
+
+        // Unified post-claim error convergence (closes P1-01!):
+        // ANY non-terminal failure after claiming & dispatching MUST persist `ObligationState::Unknown`
+        // (unless the obligation is already terminal) and propagate ledger persistence failures!
+        if let Err(err) = loop_res {
+            let reason = match err {
+                WorkerError::Timeout => "WORKER_DEADLINE_EXCEEDED".to_string(),
+                ref other => format!("WORKER_POST_CLAIM_ERROR: {other}"),
+            };
+            match ledger.transition_obligation(
+                &req_instance_id,
+                req_epoch,
+                &req_op_id,
+                ObligationState::Unknown,
+                &Val::Str(reason),
+                now_ms,
+            ) {
+                Ok(_) => return Err(err),
+                Err(crate::ledger::LedgerError::InvalidTransition(_)) => return Err(err),
+                Err(le) => return Err(WorkerError::from(le)),
+            }
         }
+        loop_res
     }
 
     pub fn shutdown(mut self) -> Result<(), WorkerError> {

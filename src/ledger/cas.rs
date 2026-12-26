@@ -7,7 +7,7 @@ use crate::ledger::schema::Ledger;
 use crate::ledger::types::{
     ApprovalRow, CasOutcome, ExternalFactStatus, InstanceRow, JournalEvent, JournalEventType,
     LedgerError, ObligationRecord, ObligationState, OutboxRow, SnapshotBundle, StreamRow,
-    TakeoverTicket, VerificationSnapshot,
+    TakeoverTicket, VerificationSnapshot, checked_sql_i64,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::borrow::Cow;
@@ -107,10 +107,15 @@ impl Ledger {
         new_vow_hash: &str,
         timestamp_ms: u64,
     ) -> Result<CasOutcome, LedgerError> {
+        let new_epoch = snapshot.fencing_epoch.checked_add(1).ok_or_else(|| {
+            LedgerError::InvalidTransition("SQLITE_I64_OVERFLOW: fencing_epoch overflow".to_string())
+        })?;
+        let new_epoch_i64 = checked_sql_i64("new_epoch", new_epoch)?;
+        let old_epoch_i64 = checked_sql_i64("fencing_epoch", snapshot.fencing_epoch)?;
+        let old_seq_i64 = checked_sql_i64("journal_seq", snapshot.journal_seq)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let new_epoch = snapshot.fencing_epoch + 1;
         let updated = tx.execute(
             "UPDATE instances
                 SET artifact_id = ?1,
@@ -128,14 +133,14 @@ impl Ledger {
             params![
                 new_artifact.0,
                 new_artifact_content_hash,
-                new_epoch as i64,
+                new_epoch_i64,
                 new_vow_json,
                 new_vow_hash,
                 snapshot.instance_id,
                 snapshot.artifact_id.0,
                 snapshot.artifact_content_hash,
-                snapshot.fencing_epoch as i64,
-                snapshot.journal_seq as i64,
+                old_epoch_i64,
+                old_seq_i64,
                 snapshot.obligation_state_hash,
                 snapshot.cumulative_vow_hash,
             ],

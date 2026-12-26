@@ -826,7 +826,7 @@ fn run_zombie_fencing_check(
         });
         // Check idempotency / fencing on the REAL obligation key if retry is still within TTL,
         // otherwise verify that a blind retry is rejected by the ledger guard.
-        let retry_now = ob.created_ms.saturating_add(1);
+        let retry_now = ob.created_ms.saturating_add(1).min(i64::MAX as u64);
         world.now_ms = retry_now;
         if let Ok((_, retry_att)) = sim_ledger.record_retry_attempt(
             instance_id,
@@ -855,6 +855,7 @@ fn run_zombie_fencing_check(
                 ("order_id", Val::Str(probe_op.business_key.clone())),
                 ("idemp_key", Val::Str(format!("probe:{}", probe_op.business_key))),
             ]);
+            let probe_exp = retry_now.saturating_add(60_000).min(i64::MAX as u64);
             let (_, probe_att) = sim_ledger
                 .record_initial_intent(
                     instance_id,
@@ -865,7 +866,7 @@ fn run_zombie_fencing_check(
                     None,
                     &probe_input,
                     Some(&format!("probe:{}", probe_op.business_key)),
-                    Some(retry_now.saturating_add(60_000)),
+                    Some(probe_exp),
                     retry_now,
                 )
                 .map_err(|e| vec![format!("L3_FENCING_PROBE_INTENT_ERROR: {e:?}")])?;

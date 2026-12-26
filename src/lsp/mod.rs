@@ -151,19 +151,10 @@ fn handle_notification(
         "textDocument/didSave" => {
             if let Ok(p) = serde_json::from_value::<DidSaveTextDocumentParams>(not.params) {
                 let uri = p.text_document.uri;
-                if let Some(text) = p.text {
-                    if let Some(existing) = docs.get(&uri)
-                        && existing.text == text
-                    {
-                        publish_diagnostics(connection, uri, existing.analysis.diagnostics.clone())?;
-                    } else {
-                        let ver = docs.get(&uri).map(|d| d.version).unwrap_or(0);
-                        let doc = OpenDoc::new(ver, text);
-                        let diags = doc.analysis.diagnostics.clone();
-                        docs.insert(uri.clone(), doc);
-                        publish_diagnostics(connection, uri, diags)?;
-                    }
-                } else if let Some(doc) = docs.get(&uri) {
+                // Ignore `didSave` for documents that are not open (never resurrect closed docs!),
+                // and treat versioned `didChange` as authoritative so an unversioned `didSave`
+                // cannot roll back newer text while preserving its version number (closes P1-06!).
+                if let Some(doc) = docs.get(&uri) {
                     publish_diagnostics(connection, uri, doc.analysis.diagnostics.clone())?;
                 }
             }

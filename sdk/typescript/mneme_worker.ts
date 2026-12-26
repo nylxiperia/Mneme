@@ -1398,8 +1398,10 @@ export class MnemeWorker {
 					invokeQueue.push(parsed);
 					drainQueue();
 				} else {
+					const label =
+						typeof msgType === "string" ? msgType : safeErrorString(msgType);
 					process.stderr.write(
-						`mneme_worker: ignoring unexpected msg_type=${String(msgType)}\n`,
+						`mneme_worker: ignoring unexpected msg_type=${label}\n`,
 					);
 				}
 			};
