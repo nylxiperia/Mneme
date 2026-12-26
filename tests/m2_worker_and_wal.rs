@@ -1156,6 +1156,8 @@ fn m2_audit3_compensate_replay_nested_race_and_inflight_cancel_unknown() {
             input: Val::Int(i),
         })
         .collect();
+    let peer_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let peer_flag = std::sync::Arc::clone(&peer_in_flight);
     let sum = execute_bounded_fanout(
         &mut l_if,
         "inst-if",
@@ -1167,12 +1169,20 @@ fn m2_audit3_compensate_replay_nested_race_and_inflight_cancel_unknown() {
             queue_capacity: 8,
             cancel_after_completions: Some(1),
         },
-        |task, cancel_flag| {
-            // Task 0 finishes quickly to trigger cancel; other in-flight tasks loop until cancelled!
+        move |task, cancel_flag| {
+            // Task 0 waits deterministically until at least one peer is genuinely in-flight,
+            // then completes quickly to trigger cooperative in-flight cancellation (zero CI flake!).
             if task.input == Val::Int(0) {
+                for _ in 0..200 {
+                    if peer_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 return Ok(Val::Str("fast_ok".to_string()));
             }
-            for _ in 0..40 {
+            peer_flag.store(true, Ordering::Release);
+            for _ in 0..80 {
                 if cancel_flag.load(Ordering::Acquire) {
                     return Err(Val::Str("CANCELLED".to_string()));
                 }
