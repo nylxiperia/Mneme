@@ -3,7 +3,7 @@ name = "mneme"
 version = "0.1.0"
 edition = "2024"
 description = "Mneme: Durable Interaction, Epistemic Fulfillment Conservation & Verifiable Live Evolution for AI Agents"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [features]
 default = ["cli"]

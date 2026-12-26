@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/nylxiperia/Mneme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nylxiperia/Mneme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/nylxiperia/Mneme?style=flat-square" alt="License"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square" alt="Rust Edition 2024">
   <img src="https://img.shields.io/badge/unsafe__code-forbid-success?style=flat-square" alt="unsafe_code forbid">
 </p>
@@ -88,4 +88,13 @@ cargo run --locked -- bench-wal --tasks 200
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
