@@ -5,11 +5,12 @@ use crate::ir::{ArtifactId, AttemptId, EffectId, FrozenVow, OperationId, Val};
 use crate::ledger::outbox::append_event_tx;
 use crate::ledger::schema::Ledger;
 use crate::ledger::types::{
-    ApprovalRow, CasOutcome, InstanceRow, JournalEvent, JournalEventType,
-    LedgerError, ObligationRecord, OutboxRow, SnapshotBundle, StreamRow,
+    ApprovalRow, CasOutcome, ExternalFactStatus, InstanceRow, JournalEvent, JournalEventType,
+    LedgerError, ObligationRecord, ObligationState, OutboxRow, SnapshotBundle, StreamRow,
     TakeoverTicket, VerificationSnapshot,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 impl Ledger {
@@ -495,7 +496,7 @@ pub(super) fn get_instance_conn(conn: &Connection, instance_id: &str) -> Result<
 }
 
 pub(super) fn list_events_conn(conn: &Connection, instance_id: &str) -> Result<Vec<JournalEvent>, LedgerError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT instance_id, seq, attempt_id, operation_id_json, effect_id, event_type_json,
                 input_digest, payload_json, emitter_epoch, timestamp_ms
          FROM journal_events WHERE instance_id = ?1 ORDER BY seq ASC",
@@ -540,7 +541,7 @@ pub(super) fn list_obligations_conn(
     conn: &Connection,
     instance_id: &str,
 ) -> Result<Vec<ObligationRecord>, LedgerError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT instance_id, operation_id_json, effect_id, contract_ver, parent_op_key,
                 state_json, external_status_json, input_digest, dedup_key, dedup_expires_ms,
                 last_attempt_id, created_ms, updated_seq
@@ -587,7 +588,7 @@ pub(super) fn list_obligations_conn(
 }
 
 pub(super) fn list_outbox_conn(conn: &Connection, instance_id: &str) -> Result<Vec<OutboxRow>, LedgerError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT attempt_id, instance_id, op_key, effect_id, fencing_epoch,
                 dedup_key, dedup_expires_ms, payload_json, status, receipt_kind
          FROM outbox WHERE instance_id = ?1 ORDER BY attempt_id ASC",
@@ -629,7 +630,7 @@ pub(super) fn list_approvals_conn(
     conn: &Connection,
     instance_id: &str,
 ) -> Result<Vec<ApprovalRow>, LedgerError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT correlation_id, instance_id, op_key, status, expires_ms,
                 decision_payload_json, resolved_at_ms
          FROM approvals WHERE instance_id = ?1 ORDER BY correlation_id ASC",
@@ -666,7 +667,7 @@ pub(super) fn list_approvals_conn(
 }
 
 pub(super) fn list_streams_conn(conn: &Connection, instance_id: &str) -> Result<Vec<StreamRow>, LedgerError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT instance_id, correlation_id, stream_id, last_chunk_seq, finalized
          FROM streams WHERE instance_id = ?1 ORDER BY correlation_id ASC, stream_id ASC",
     )?;
@@ -693,38 +694,113 @@ pub(super) fn list_streams_conn(conn: &Connection, instance_id: &str) -> Result<
     Ok(out)
 }
 
+fn state_canonical_tag_from_json(state_json: &str) -> Result<Cow<'static, str>, LedgerError> {
+    match state_json {
+        "\"Requested\"" => Ok(Cow::Borrowed("Requested")),
+        "\"InFlight\"" => Ok(Cow::Borrowed("InFlight")),
+        "\"CommittedUnconsumed\"" => Ok(Cow::Borrowed("CommittedUnconsumed")),
+        "\"Failed\"" => Ok(Cow::Borrowed("Failed")),
+        "\"Unknown\"" => Ok(Cow::Borrowed("Unknown")),
+        "\"Reconciling\"" => Ok(Cow::Borrowed("Reconciling")),
+        "\"Settled\"" => Ok(Cow::Borrowed("Settled")),
+        other => {
+            let st: ObligationState = serde_json::from_str(other)?;
+            Ok(Cow::Owned(st.canonical_tag()))
+        }
+    }
+}
+
+fn external_status_from_json(ext_json: &str) -> Result<ExternalFactStatus, LedgerError> {
+    match ext_json {
+        "\"None\"" => Ok(ExternalFactStatus::None),
+        "\"ConfirmedCommitted\"" => Ok(ExternalFactStatus::ConfirmedCommitted),
+        "\"ConfirmedFailed\"" => Ok(ExternalFactStatus::ConfirmedFailed),
+        "\"Conflict\"" => Ok(ExternalFactStatus::Conflict),
+        other => Ok(serde_json::from_str(other)?),
+    }
+}
+
+/// Zero-deserialization streamed obligation hash refresh (byte-for-byte identical to `compute_obligations_hash`).
 pub(super) fn refresh_obligation_hash_tx(
     tx: &rusqlite::Transaction<'_>,
     instance_id: &str,
 ) -> Result<(), LedgerError> {
-    let obls = list_obligations_conn(tx, instance_id)?;
-    let hash = compute_obligations_hash(&obls);
-    tx.execute(
+    let mut hasher = blake3::Hasher::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT op_key, effect_id, contract_ver, parent_op_key,
+                    state_json, external_status_json, input_digest,
+                    dedup_key, dedup_expires_ms, last_attempt_id
+             FROM obligations WHERE instance_id = ?1 ORDER BY op_key ASC",
+        )?;
+        let mut rows = stmt.query(params![instance_id])?;
+        while let Some(r) = rows.next()? {
+            let op_key: String = r.get(0)?;
+            let effect_id: String = r.get(1)?;
+            let contract_ver: u32 = r.get::<_, i64>(2)? as u32;
+            let parent_op_key: Option<String> = r.get(3)?;
+            let state_json: String = r.get(4)?;
+            let ext_json: String = r.get(5)?;
+            let input_digest: String = r.get(6)?;
+            let dedup_key: Option<String> = r.get(7)?;
+            let dedup_expires_ms: Option<u64> = r.get::<_, Option<i64>>(8)?.map(|v| v as u64);
+            let last_attempt_id: Option<String> = r.get(9)?;
+
+            let state_tag = state_canonical_tag_from_json(&state_json)?;
+            let ext_status = external_status_from_json(&ext_json)?;
+
+            buf.clear();
+            serde_json::to_writer(
+                &mut buf,
+                &(
+                    &op_key,
+                    &effect_id,
+                    contract_ver,
+                    state_tag.as_ref(),
+                    &ext_status,
+                    &input_digest,
+                    &parent_op_key,
+                    &dedup_key,
+                    dedup_expires_ms,
+                    &last_attempt_id,
+                ),
+            )?;
+            hasher.update(&(buf.len() as u64).to_le_bytes());
+            hasher.update(&buf);
+        }
+    }
+    let hash = hasher.finalize().to_hex().to_string();
+    let mut upd = tx.prepare_cached(
         "UPDATE instances SET obligation_state_hash = ?1 WHERE instance_id = ?2",
-        params![hash, instance_id],
     )?;
+    upd.execute(params![hash, instance_id])?;
     Ok(())
 }
 
 /// Canonical BLAKE3 hash covering ALL obligation fields.
 pub fn compute_obligations_hash(obligations: &[ObligationRecord]) -> String {
     let mut hasher = blake3::Hasher::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
     for ob in obligations {
-        let raw = serde_json::to_vec(&(
-            ob.operation_id.canonical_key(),
-            &ob.effect_id.0,
-            ob.contract_ver,
-            ob.state.canonical_tag(),
-            &ob.external_status,
-            &ob.input_digest,
-            &ob.parent_op_key,
-            &ob.dedup_key,
-            ob.dedup_expires_ms,
-            ob.last_attempt_id.as_ref().map(|a| &a.0),
-        ))
-        .unwrap_or_default();
-        hasher.update(&(raw.len() as u64).to_le_bytes());
-        hasher.update(&raw);
+        buf.clear();
+        let _ = serde_json::to_writer(
+            &mut buf,
+            &(
+                ob.operation_id.canonical_key(),
+                &ob.effect_id.0,
+                ob.contract_ver,
+                ob.state.canonical_tag(),
+                &ob.external_status,
+                &ob.input_digest,
+                &ob.parent_op_key,
+                &ob.dedup_key,
+                ob.dedup_expires_ms,
+                ob.last_attempt_id.as_ref().map(|a| &a.0),
+            ),
+        );
+        hasher.update(&(buf.len() as u64).to_le_bytes());
+        hasher.update(&buf);
     }
     hasher.finalize().to_hex().to_string()
 }

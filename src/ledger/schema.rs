@@ -35,8 +35,18 @@ fn read_optional_file_bytes(p: &Path) -> Result<Option<Vec<u8>>, LedgerError> {
     }
 }
 
-fn hash_optional_file(p: &Path) -> Result<Option<[u8; 32]>, LedgerError> {
-    Ok(read_optional_file_bytes(p)?.map(|b| *blake3::hash(&b).as_bytes()))
+fn hash_file_streaming(p: &Path) -> Result<Option<[u8; 32]>, LedgerError> {
+    match std::fs::File::open(p) {
+        Ok(mut f) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher
+                .update_reader(&mut f)
+                .map_err(|e| LedgerError::Sql(format!("hash `{}`: {e}", p.display())))?;
+            Ok(Some(*hasher.finalize().as_bytes()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(LedgerError::Sql(format!("open `{}`: {e}", p.display()))),
+    }
 }
 
 pub struct Ledger {
@@ -131,18 +141,20 @@ impl Ledger {
             let pre_db_hash = *blake3::hash(&db_bytes).as_bytes();
             let pre_wal_hash = wal_bytes.as_deref().map(|b| *blake3::hash(b).as_bytes());
 
-            // Cryptographic post-read stability check: confirms neither DB nor WAL mutated/checkpointed
-            // (even via same-length in-place rewrite!) while we captured the pair.
-            let post_db_bytes = std::fs::read(&primary_db).map_err(|e| {
-                LedgerError::Sql(format!("re-read ledger `{}`: {e}", primary_db.display()))
+            // Cryptographic post-read stability check (streaming BLAKE3: zero duplicate full-file RAM buffer!).
+            let post_db_hash = hash_file_streaming(&primary_db)?.ok_or_else(|| {
+                LedgerError::Sql(format!(
+                    "ledger disappeared during snapshot `{}`",
+                    primary_db.display()
+                ))
             })?;
-            let post_db_hash = *blake3::hash(&post_db_bytes).as_bytes();
-            let post_wal_hash = hash_optional_file(&wal_path)?;
+            let post_wal_hash = hash_file_streaming(&wal_path)?;
             if pre_db_hash != post_db_hash || pre_wal_hash != post_wal_hash {
                 saw_conflict = true;
                 last_err =
                     "concurrent ledger write/checkpoint detected (BLAKE3 digest changed during snapshot)"
                         .to_string();
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
                 continue;
             }
 
@@ -211,6 +223,8 @@ impl Ledger {
             }
         };
         conn.busy_timeout(Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "query_only", "ON")?;
         for table in [
             "ledger_meta",
             "instances",
@@ -347,6 +361,13 @@ impl Ledger {
                 receipt_kind TEXT
             );
 
+            CREATE INDEX IF NOT EXISTS idx_outbox_instance_attempt
+                ON outbox(instance_id, attempt_id);
+
+            CREATE INDEX IF NOT EXISTS idx_outbox_pending_op
+                ON outbox(instance_id, op_key)
+                WHERE status = 'DISPATCHED' AND receipt_kind IS NULL;
+
             CREATE TABLE IF NOT EXISTS approvals (
                 instance_id TEXT NOT NULL,
                 correlation_id TEXT NOT NULL,
@@ -358,6 +379,10 @@ impl Ledger {
                 PRIMARY KEY (instance_id, correlation_id),
                 FOREIGN KEY (instance_id, op_key) REFERENCES obligations(instance_id, op_key)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_approvals_pending_expiry
+                ON approvals(instance_id, expires_ms)
+                WHERE status = 'PENDING';
 
             CREATE TABLE IF NOT EXISTS streams (
                 instance_id TEXT NOT NULL,
@@ -524,17 +549,19 @@ impl Ledger {
                 inst.status,
             ],
         )?;
-        for ev in &bundle.events {
-            let op_json = match &ev.operation_id {
-                Some(op) => Some(serde_json::to_string(op)?),
-                None => None,
-            };
-            ctx.execute(
+        if !bundle.events.is_empty() {
+            let mut stmt = ctx.prepare(
                 "INSERT INTO journal_events (
                     instance_id, seq, attempt_id, operation_id_json, effect_id,
                     event_type_json, input_digest, payload_json, emitter_epoch, timestamp_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
+            )?;
+            for ev in &bundle.events {
+                let op_json = match &ev.operation_id {
+                    Some(op) => Some(serde_json::to_string(op)?),
+                    None => None,
+                };
+                stmt.execute(params![
                     ev.instance_id,
                     ev.seq as i64,
                     ev.attempt_id.as_ref().map(|a| a.0.as_str()),
@@ -545,17 +572,19 @@ impl Ledger {
                     serde_json::to_string(&ev.payload)?,
                     ev.emitter_epoch as i64,
                     ev.timestamp_ms as i64,
-                ],
-            )?;
+                ])?;
+            }
         }
-        for ob in &bundle.obligations {
-            ctx.execute(
+        if !bundle.obligations.is_empty() {
+            let mut stmt = ctx.prepare(
                 "INSERT INTO obligations (
                     instance_id, op_key, operation_id_json, effect_id, contract_ver, parent_op_key,
                     state_json, external_status_json, input_digest, dedup_key, dedup_expires_ms,
                     last_attempt_id, created_ms, updated_seq
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
+            )?;
+            for ob in &bundle.obligations {
+                stmt.execute(params![
                     ob.instance_id,
                     ob.operation_id.canonical_key(),
                     serde_json::to_string(&ob.operation_id)?,
@@ -570,16 +599,18 @@ impl Ledger {
                     ob.last_attempt_id.as_ref().map(|a| a.0.as_str()),
                     ob.created_ms as i64,
                     ob.updated_seq as i64,
-                ],
-            )?;
+                ])?;
+            }
         }
-        for row in &bundle.outbox {
-            ctx.execute(
+        if !bundle.outbox.is_empty() {
+            let mut stmt = ctx.prepare(
                 "INSERT INTO outbox (
                     attempt_id, instance_id, op_key, effect_id, fencing_epoch,
                     dedup_key, dedup_expires_ms, payload_json, status, receipt_kind
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
+            )?;
+            for row in &bundle.outbox {
+                stmt.execute(params![
                     row.attempt_id.0,
                     row.instance_id,
                     row.op_key,
@@ -590,20 +621,22 @@ impl Ledger {
                     serde_json::to_string(&row.payload)?,
                     row.status,
                     row.receipt_kind,
-                ],
-            )?;
+                ])?;
+            }
         }
-        for ap in &bundle.approvals {
-            let dec_json = match &ap.decision_payload {
-                Some(v) => Some(serde_json::to_string(v)?),
-                None => None,
-            };
-            ctx.execute(
+        if !bundle.approvals.is_empty() {
+            let mut stmt = ctx.prepare(
                 "INSERT INTO approvals (
                     instance_id, correlation_id, op_key, status, expires_ms,
                     decision_payload_json, resolved_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
+            )?;
+            for ap in &bundle.approvals {
+                let dec_json = match &ap.decision_payload {
+                    Some(v) => Some(serde_json::to_string(v)?),
+                    None => None,
+                };
+                stmt.execute(params![
                     ap.instance_id,
                     ap.correlation_id,
                     ap.op_key,
@@ -611,22 +644,24 @@ impl Ledger {
                     ap.expires_ms as i64,
                     dec_json,
                     ap.resolved_at_ms.map(|v| v as i64),
-                ],
-            )?;
+                ])?;
+            }
         }
-        for st in &bundle.streams {
-            ctx.execute(
+        if !bundle.streams.is_empty() {
+            let mut stmt = ctx.prepare(
                 "INSERT INTO streams (
                     instance_id, correlation_id, stream_id, last_chunk_seq, finalized
                  ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
+            )?;
+            for st in &bundle.streams {
+                stmt.execute(params![
                     st.instance_id,
                     st.correlation_id,
                     st.stream_id,
                     st.last_chunk_seq.map(|v| v as i64),
                     i64::from(st.finalized),
-                ],
-            )?;
+                ])?;
+            }
         }
         ctx.commit()?;
 

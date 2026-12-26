@@ -448,13 +448,13 @@ fn record_initial_intent_in_tx(
     let op_key = op_id.canonical_key();
     let input_digest = input.canonical_digest();
 
-    let existing: Option<(String, String)> = tx
-        .query_row(
+    let existing: Option<(String, String)> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT input_digest, state_json FROM obligations WHERE instance_id = ?1 AND op_key = ?2",
-            params![instance_id, op_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![instance_id, op_key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+    };
     if let Some((prev_digest, _)) = existing {
         if prev_digest != input_digest {
             return Err(LedgerError::InputDigestMismatch {
@@ -497,13 +497,15 @@ fn record_initial_intent_in_tx(
         timestamp_ms,
     )?;
 
-    tx.execute(
-        "INSERT INTO obligations (
-            instance_id, op_key, operation_id_json, effect_id, contract_ver, parent_op_key,
-            state_json, external_status_json, input_digest, dedup_key, dedup_expires_ms,
-            last_attempt_id, created_ms, updated_seq
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO obligations (
+                instance_id, op_key, operation_id_json, effect_id, contract_ver, parent_op_key,
+                state_json, external_status_json, input_digest, dedup_key, dedup_expires_ms,
+                last_attempt_id, created_ms, updated_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        stmt.execute(params![
             instance_id,
             op_key,
             serde_json::to_string(op_id)?,
@@ -518,15 +520,17 @@ fn record_initial_intent_in_tx(
             attempt_id.0,
             ts_i64,
             seq as i64,
-        ],
-    )?;
+        ])?;
+    }
 
-    tx.execute(
-        "INSERT INTO outbox (
-            attempt_id, instance_id, op_key, effect_id, fencing_epoch,
-            dedup_key, dedup_expires_ms, payload_json, status, receipt_kind
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'DISPATCHED', NULL)",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO outbox (
+                attempt_id, instance_id, op_key, effect_id, fencing_epoch,
+                dedup_key, dedup_expires_ms, payload_json, status, receipt_kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'DISPATCHED', NULL)",
+        )?;
+        stmt.execute(params![
             attempt_id.0,
             instance_id,
             op_key,
@@ -535,8 +539,8 @@ fn record_initial_intent_in_tx(
             dedup_key,
             dedup_exp_i64,
             serde_json::to_string(input)?,
-        ],
-    )?;
+        ])?;
+    }
 
     Ok((seq, attempt_id))
 }
@@ -550,13 +554,15 @@ fn ingest_attempt_receipt_in_tx(
     payload: &Val,
     timestamp_ms: u64,
 ) -> Result<ReceiptOutcome, LedgerError> {
-    let row: Option<(String, String, i64, Option<String>)> = tx
-        .query_row(
+    let row: Option<(String, String, i64, Option<String>)> = {
+        let mut stmt = tx.prepare_cached(
             "SELECT op_key, effect_id, fencing_epoch, receipt_kind FROM outbox WHERE attempt_id = ?1 AND instance_id = ?2",
-            params![attempt_id.0, instance_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
+        )?;
+        stmt.query_row(params![attempt_id.0, instance_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?
+    };
 
     let (op_key, effect_id_str, outbox_epoch, prev_receipt) =
         row.ok_or_else(|| LedgerError::UnknownAttempt(attempt_id.0.clone()))?;
@@ -569,12 +575,15 @@ fn ingest_attempt_receipt_in_tx(
 
     let receipt_tag = if committed { "COMMITTED" } else { "FAILED" };
 
-    let (op_json, cur_state_json, cur_ext_json): (String, String, String) = tx.query_row(
-        "SELECT operation_id_json, state_json, external_status_json
-         FROM obligations WHERE instance_id = ?1 AND op_key = ?2",
-        params![instance_id, op_key],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let (op_json, cur_state_json, cur_ext_json): (String, String, String) = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT operation_id_json, state_json, external_status_json
+             FROM obligations WHERE instance_id = ?1 AND op_key = ?2",
+        )?;
+        stmt.query_row(params![instance_id, op_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+    };
     let op_id: OperationId = serde_json::from_str(&op_json)?;
     let cur_state: ObligationState = serde_json::from_str(&cur_state_json)?;
     let cur_ext: ExternalFactStatus = serde_json::from_str(&cur_ext_json)?;
@@ -643,10 +652,12 @@ fn ingest_attempt_receipt_in_tx(
         timestamp_ms,
     )?;
 
-    tx.execute(
-        "UPDATE outbox SET status = 'RECEIVED', receipt_kind = ?1 WHERE attempt_id = ?2",
-        params![receipt_tag, attempt_id.0],
-    )?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE outbox SET status = 'RECEIVED', receipt_kind = ?1 WHERE attempt_id = ?2",
+        )?;
+        stmt.execute(params![receipt_tag, attempt_id.0])?;
+    }
 
     let next_ext = if prior_positive {
         ExternalFactStatus::Conflict
@@ -693,17 +704,19 @@ fn ingest_attempt_receipt_in_tx(
         return Ok(ReceiptOutcome::Applied);
     }
 
-    tx.execute(
-        "UPDATE obligations SET state_json = ?1, external_status_json = ?2, updated_seq = ?3
-         WHERE instance_id = ?4 AND op_key = ?5",
-        params![
+    {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE obligations SET state_json = ?1, external_status_json = ?2, updated_seq = ?3
+             WHERE instance_id = ?4 AND op_key = ?5",
+        )?;
+        stmt.execute(params![
             serde_json::to_string(&next_state)?,
             serde_json::to_string(&next_ext)?,
             seq as i64,
             instance_id,
             op_key,
-        ],
-    )?;
+        ])?;
+    }
 
     Ok(ReceiptOutcome::Applied)
 }

@@ -510,6 +510,62 @@ pub fn run_blame(
         .map(|e| (e.seq, e.emitter_epoch))
         .collect();
 
+    // Pre-index outbox rows & per-operation event summaries in O(E + A) instead of O(O * (E + A))
+    let mut outbox_by_op: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for r in &outbox {
+        outbox_by_op
+            .entry(r.op_key.as_str())
+            .or_default()
+            .push(format!(
+                "{} (epoch={}, status={})",
+                r.attempt_id.0, r.fencing_epoch, r.status
+            ));
+    }
+
+    #[derive(Default)]
+    struct EvStats {
+        reconcile_cnt: usize,
+        conflict_cnt: usize,
+        first_seq: u64,
+        last_seq: u64,
+    }
+    let mut stats_by_op: BTreeMap<String, EvStats> = BTreeMap::new();
+    let mut prefetch_by_eff_item: BTreeMap<(&str, &str), (usize, u64, u64)> = BTreeMap::new();
+
+    for ev in &events {
+        if let Some(op) = &ev.operation_id {
+            let key = op.canonical_key();
+            let st = stats_by_op.entry(key).or_insert(EvStats {
+                reconcile_cnt: 0,
+                conflict_cnt: 0,
+                first_seq: u64::MAX,
+                last_seq: 0,
+            });
+            st.first_seq = st.first_seq.min(ev.seq);
+            st.last_seq = st.last_seq.max(ev.seq);
+            match ev.event_type {
+                JournalEventType::PreFetchedEvidence => st.reconcile_cnt += 1,
+                JournalEventType::ReadOnlyRecorded if matches!(ev.payload, Val::ResultOk(_)) => {
+                    st.reconcile_cnt += 1;
+                }
+                JournalEventType::ReceiptConflict => st.conflict_cnt += 1,
+                _ => {}
+            }
+        } else if ev.event_type == JournalEventType::PreFetchedEvidence
+            && let (Some(eff), Some(item_key)) = (
+                ev.effect_id.as_ref(),
+                ev.payload.get_field("item_key").and_then(Val::as_str),
+            )
+        {
+            let entry = prefetch_by_eff_item
+                .entry((eff.0.as_str(), item_key))
+                .or_insert((0, u64::MAX, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.min(ev.seq);
+            entry.2 = entry.2.max(ev.seq);
+        }
+    }
+
     let mut entries = Vec::new();
     for ob in &obligations {
         let key = ob.operation_id.canonical_key();
@@ -519,43 +575,27 @@ pub fn run_blame(
         {
             continue;
         }
-        let op_attempts: Vec<String> = outbox
-            .iter()
-            .filter(|r| r.op_key == key)
-            .map(|r| format!("{} (epoch={}, status={})", r.attempt_id.0, r.fencing_epoch, r.status))
-            .collect();
+        let op_attempts = outbox_by_op
+            .get(key.as_str())
+            .cloned()
+            .unwrap_or_default();
 
         let mut reconcile_cnt = 0usize;
         let mut conflict_cnt = 0usize;
         let mut first_seq = u64::MAX;
         let mut last_seq = ob.updated_seq;
-        for ev in &events {
-            let matches = ev
-                .operation_id
-                .as_ref()
-                .is_some_and(|op| op.canonical_key() == key)
-                || (ev.event_type == JournalEventType::PreFetchedEvidence
-                    && ev.effect_id.as_ref() == Some(&ob.effect_id)
-                    && ev.payload.get_field("item_key").and_then(Val::as_str)
-                        == Some(ob.operation_id.business_key.as_str()));
-            if matches {
-                first_seq = first_seq.min(ev.seq);
-                last_seq = last_seq.max(ev.seq);
-                match ev.event_type {
-                    JournalEventType::PreFetchedEvidence => {
-                        reconcile_cnt += 1;
-                    }
-                    JournalEventType::ReadOnlyRecorded
-                        if matches!(ev.payload, Val::ResultOk(_)) =>
-                    {
-                        reconcile_cnt += 1;
-                    }
-                    JournalEventType::ReceiptConflict => {
-                        conflict_cnt += 1;
-                    }
-                    _ => {}
-                }
-            }
+        if let Some(st) = stats_by_op.get(&key) {
+            reconcile_cnt += st.reconcile_cnt;
+            conflict_cnt += st.conflict_cnt;
+            first_seq = first_seq.min(st.first_seq);
+            last_seq = last_seq.max(st.last_seq);
+        }
+        if let Some(&(pf_cnt, pf_first, pf_last)) =
+            prefetch_by_eff_item.get(&(ob.effect_id.0.as_str(), ob.operation_id.business_key.as_str()))
+        {
+            reconcile_cnt += pf_cnt;
+            first_seq = first_seq.min(pf_first);
+            last_seq = last_seq.max(pf_last);
         }
 
         // Only count upgrades that occurred while the obligation was still unsettled (stop at settlement seq!)

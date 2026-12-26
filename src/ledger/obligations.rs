@@ -570,7 +570,7 @@ impl Ledger {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inst = get_instance_conn(&tx, instance_id)?;
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare_cached(
             "SELECT correlation_id, op_key FROM approvals
              WHERE instance_id = ?1 AND status = 'PENDING' AND expires_ms < ?2
              ORDER BY correlation_id ASC",
@@ -832,7 +832,8 @@ pub(super) fn has_reconciliation_evidence_tx(
     require_committed_val: Option<bool>,
 ) -> Result<bool, LedgerError> {
     let op_json = serde_json::to_string(op_id)?;
-    // Indexed SQL filter over ONLY evidence-bearing event types + prepare_cached (eliminates O(E^2) full-journal JSON parsing!)
+    // Push operation_id/effect_id filtering into SQL so unrelated operations' evidence payloads
+    // are NEVER fetched or JSON-deserialized!
     let mut stmt = tx.prepare_cached(
         "SELECT seq, event_type_json, operation_id_json, effect_id, payload_json
          FROM journal_events
@@ -844,9 +845,13 @@ pub(super) fn has_reconciliation_evidence_tx(
                '\"ReadOnlyRecorded\"',
                '\"ApprovalResolved\"'
            )
+           AND (
+               operation_id_json = ?2
+               OR (operation_id_json IS NULL AND effect_id = ?3)
+           )
          ORDER BY seq ASC",
     )?;
-    let rows = stmt.query_map(params![instance_id], |r| {
+    let rows = stmt.query_map(params![instance_id, op_json, op_id.namespace], |r| {
         Ok((
             r.get::<_, i64>(0)? as u64,
             r.get::<_, String>(1)?,
@@ -866,30 +871,36 @@ pub(super) fn has_reconciliation_evidence_tx(
     for r in rows {
         let (seq, et_json, ev_op_json, ev_eff, payload_json) = r?;
         let et: JournalEventType = serde_json::from_str(&et_json)?;
+        // Check cheap metadata filters BEFORE parsing payload_json
+        if let Some(ev_op) = ev_op_json.as_deref() {
+            if ev_op != op_json.as_str() {
+                continue;
+            }
+            let eff_ok = matches!(et, JournalEventType::ReadOnlyRecorded)
+                || ev_eff
+                    .as_deref()
+                    .is_none_or(|e| e == op_id.namespace.as_str());
+            if !eff_ok {
+                continue;
+            }
+        } else if ev_eff.as_deref() != Some(op_id.namespace.as_str()) {
+            continue;
+        }
         let payload: Val = serde_json::from_str(&payload_json)?;
         // Strict identity matching (closes P0-09!):
-        // - If the event carries an explicit `operation_id`, ONLY match when it matches `op_id` AND neither
-        //   its target `effect_id` (for non-ReadOnly events) nor its `payload.item_key` contradicts `op_id`!
-        // - Use the `(effect_id, payload.item_key)` fallback ONLY for genuinely operation-less evidence!
-        let matches_op = match ev_op_json.as_deref() {
-            Some(ev_op) => {
-                let eff_ok = matches!(et, JournalEventType::ReadOnlyRecorded)
-                    || ev_eff
-                        .as_deref()
-                        .is_none_or(|e| e == op_id.namespace.as_str());
-                let item_ok = payload
-                    .get_field("item_key")
-                    .and_then(Val::as_str)
-                    .is_none_or(|k| k == op_id.business_key.as_str());
-                ev_op == op_json.as_str() && eff_ok && item_ok
-            }
+        // - If the event carries an explicit `operation_id`, payload.item_key (if present) must match.
+        // - For operation-less evidence, require matching `payload.item_key`.
+        let item_ok = match ev_op_json.as_deref() {
+            Some(_) => payload
+                .get_field("item_key")
+                .and_then(Val::as_str)
+                .is_none_or(|k| k == op_id.business_key.as_str()),
             None => {
-                ev_eff.as_deref() == Some(op_id.namespace.as_str())
-                    && payload.get_field("item_key").and_then(Val::as_str)
-                        == Some(op_id.business_key.as_str())
+                payload.get_field("item_key").and_then(Val::as_str)
+                    == Some(op_id.business_key.as_str())
             }
         };
-        if !matches_op {
+        if !item_ok {
             continue;
         }
         match et {
