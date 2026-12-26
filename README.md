@@ -1,4 +1,19 @@
-# Mneme
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icon/mneme-badge.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/icon/mneme-mark.svg">
+    <img alt="Mneme" src="assets/icon/mneme-mark.svg" width="96" height="96">
+  </picture>
+</p>
+
+<h1 align="center">Mneme</h1>
+
+<p align="center">
+  <a href="https://github.com/nylxiperia/Mneme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nylxiperia/Mneme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/nylxiperia/Mneme?style=flat-square" alt="License"></a>
+  <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square" alt="Rust Edition 2024">
+  <img src="https://img.shields.io/badge/unsafe__code-forbid-success?style=flat-square" alt="unsafe_code forbid">
+</p>
 
 **Mneme** (Greek Μνήμη) is an Agent-first language, durable runtime, and verification toolchain for **Durable Interaction, Epistemic Fulfillment Conservation, and Verifiable Live Evolution**.
 
