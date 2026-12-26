@@ -1042,25 +1042,38 @@ export class MnemeWorker {
 
     const key = cancelRegistryKey(ctx.instanceId, ctx.attemptId, ctx.fencingEpoch);
     if (this.pendingCancels.delete(key)) {
-      this.send({
-        msg_type: "Failed",
-        attempt_id: ctx.attemptId,
-        instance_id: ctx.instanceId,
-        emitter_epoch: ctx.fencingEpoch,
-        error: valStr("CANCELLED"),
-      });
+      try {
+        this.send({
+          msg_type: "Failed",
+          attempt_id: ctx.attemptId,
+          instance_id: ctx.instanceId,
+          emitter_epoch: ctx.fencingEpoch,
+          error: valStr("CANCELLED"),
+        });
+      } catch (sendErr) {
+        process.stderr.write(`mneme_worker: failed sending CANCELLED: ${safeErrorString(sendErr)}\n`);
+      }
       return;
     }
 
     const handler = this.handlers.get(ctx.effectId);
     if (!handler) {
-      this.send({
-        msg_type: "Failed",
-        attempt_id: ctx.attemptId,
-        instance_id: ctx.instanceId,
-        emitter_epoch: ctx.fencingEpoch,
-        error: valStr(`UNREGISTERED_EFFECT:${ctx.effectId}`),
-      });
+      try {
+        this.send({
+          msg_type: "Failed",
+          attempt_id: ctx.attemptId,
+          instance_id: ctx.instanceId,
+          emitter_epoch: ctx.fencingEpoch,
+          error: valStr(`UNREGISTERED_EFFECT:${ctx.effectId}`),
+        });
+      } catch (sendErr) {
+        this.sendBoundedUnknown(
+          ctx.attemptId,
+          ctx.instanceId,
+          ctx.fencingEpoch,
+          `UNREGISTERED_EFFECT_SEND_ERROR:${safeErrorString(sendErr)}`,
+        );
+      }
       return;
     }
 

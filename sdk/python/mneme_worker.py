@@ -727,6 +727,11 @@ class MnemeWorker:
                         continue
                     if msg_type == "Invoke":
                         invoke_queue.put(msg)
+                    else:
+                        print(
+                            f"mneme_worker: ignoring unexpected msg_type={msg_type!r}",
+                            file=sys.stderr,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     print(f"mneme_worker: invalid message envelope: {exc}", file=sys.stderr)
                     continue
@@ -763,28 +768,37 @@ class MnemeWorker:
 
             try:
                 if pre_cancelled:
-                    self._send(
-                        {
-                            "msg_type": "Failed",
-                            "attempt_id": ctx.attempt_id,
-                            "instance_id": ctx.instance_id,
-                            "emitter_epoch": ctx.fencing_epoch,
-                            "error": val_str("CANCELLED"),
-                        }
-                    )
+                    try:
+                        self._send(
+                            {
+                                "msg_type": "Failed",
+                                "attempt_id": ctx.attempt_id,
+                                "instance_id": ctx.instance_id,
+                                "emitter_epoch": ctx.fencing_epoch,
+                                "error": val_str("CANCELLED"),
+                            }
+                        )
+                    except Exception as send_exc:  # noqa: BLE001
+                        print(f"mneme_worker: failed sending CANCELLED: {send_exc}", file=sys.stderr)
                     continue
 
                 handler = self._handlers.get(ctx.effect_id)
                 if handler is None:
-                    self._send(
-                        {
-                            "msg_type": "Failed",
-                            "attempt_id": ctx.attempt_id,
-                            "instance_id": ctx.instance_id,
-                            "emitter_epoch": ctx.fencing_epoch,
-                            "error": val_str(f"UNREGISTERED_EFFECT:{ctx.effect_id}"),
-                        }
-                    )
+                    try:
+                        self._send(
+                            {
+                                "msg_type": "Failed",
+                                "attempt_id": ctx.attempt_id,
+                                "instance_id": ctx.instance_id,
+                                "emitter_epoch": ctx.fencing_epoch,
+                                "error": val_str(f"UNREGISTERED_EFFECT:{ctx.effect_id}"),
+                            }
+                        )
+                    except Exception as send_exc:  # noqa: BLE001
+                        print(
+                            f"mneme_worker: failed sending UNREGISTERED_EFFECT: {send_exc}",
+                            file=sys.stderr,
+                        )
                     continue
 
                 try:

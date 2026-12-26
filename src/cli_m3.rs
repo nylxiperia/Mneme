@@ -407,11 +407,14 @@ pub fn run_simulate_cli(
             }
             (existing, true)
         }
-        Err(_) => {
+        Err(LedgerError::NotFound(_)) => {
             let created = ledger
                 .create_instance_for_program(instance_id, prog, now_ms)
                 .map_err(|e| format!("create_instance error: {e:?}"))?;
             (created, false)
+        }
+        Err(e) => {
+            return Err(format!("get_instance error: {e:?}"));
         }
     };
 

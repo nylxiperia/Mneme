@@ -1,7 +1,7 @@
 //! Content-addressed immutable BlobStore & BlobRef (Final Audit-Hardened: closes P0-9).
 //! - Strict 64-char lowercase hex BLAKE3 validation before ANY filesystem access.
 //! - Rejects symlinks on root directory, `pins.json`, temp files, and `.blob` targets.
-//! - Uses atomic `create_new` lockfile + disk reload on every pin/unpin/delete so multiple
+//! - Uses kernel `std::fs::File::lock()` + disk reload on every pin/unpin/delete so multiple
 //!   `BlobStore` instances on the same directory NEVER observe stale pins or delete pinned blobs.
 
 use crate::ir::Val;
@@ -28,22 +28,41 @@ impl BlobRef {
         Val::record([
             ("$blob_ref", Val::Bool(true)),
             ("blake3", Val::Str(self.blake3.clone())),
-            ("len_bytes", Val::Int(self.len_bytes as i64)),
+            ("len_bytes", Val::Int(self.len_bytes.min(i64::MAX as u64) as i64)),
             ("encoding", Val::Str(self.encoding.clone())),
-            ("retention_ms", Val::Int(self.retention_ms as i64)),
+            (
+                "retention_ms",
+                Val::Int(self.retention_ms.min(i64::MAX as u64) as i64),
+            ),
         ])
     }
 
     pub fn from_val(v: &Val) -> Option<Self> {
-        let is_ref = v.get_field("$blob_ref").and_then(Val::as_bool)?;
-        if !is_ref {
-            return None;
+        if v.get_field("$blob_ref").and_then(Val::as_bool) == Some(true) {
+            let blake3 = v.get_field("blake3")?.as_str()?.to_string();
+            let len_bytes = u64::try_from(v.get_field("len_bytes")?.as_int()?).ok()?;
+            let encoding = v.get_field("encoding")?.as_str()?.to_string();
+            let retention_ms = u64::try_from(v.get_field("retention_ms")?.as_int()?).ok()?;
+            return Some(Self {
+                blake3,
+                len_bytes,
+                encoding,
+                retention_ms,
+            });
         }
+        // Backwards-compatible reader for legacy `spill_and_pin_if_large` handles (`blob_blake3`).
+        let blake3 = v.get_field("blob_blake3")?.as_str()?.to_string();
+        let len_bytes = u64::try_from(v.get_field("len_bytes")?.as_int()?).ok()?;
+        let encoding = v.get_field("encoding")?.as_str()?.to_string();
+        let retention_ms = match v.get_field("retention_ms") {
+            Some(rv) => u64::try_from(rv.as_int()?).ok()?,
+            None => 0,
+        };
         Some(Self {
-            blake3: v.get_field("blake3")?.as_str()?.to_string(),
-            len_bytes: v.get_field("len_bytes")?.as_int()? as u64,
-            encoding: v.get_field("encoding")?.as_str()?.to_string(),
-            retention_ms: v.get_field("retention_ms")?.as_int()? as u64,
+            blake3,
+            len_bytes,
+            encoding,
+            retention_ms,
         })
     }
 }
@@ -269,13 +288,8 @@ impl BlobStore {
         if raw.len() <= max_inline_bytes {
             return Ok((val.clone(), None));
         }
-        let bref = self.put_and_pin(&raw, "application/json", retention_ms, op_key)?;
-        let handle_val = Val::record([
-            ("blob_blake3", Val::Str(bref.blake3.clone())),
-            ("len_bytes", Val::Int(bref.len_bytes as i64)),
-            ("encoding", Val::Str(bref.encoding.clone())),
-        ]);
-        Ok((handle_val, Some(bref)))
+        let bref = self.put_and_pin(&raw, "application/json+mneme-val", retention_ms, op_key)?;
+        Ok((bref.to_val(), Some(bref)))
     }
 
     pub fn get(&self, bref: &BlobRef) -> Result<Vec<u8>, BlobError> {

@@ -242,11 +242,17 @@ fn run_late_charge_after_cancel_sim(
     }
 
     if let Some(att) = &charge_ob.last_attempt_id {
+        let att_epoch = bundle
+            .outbox
+            .iter()
+            .find(|row| &row.attempt_id == att)
+            .map(|row| row.fencing_epoch)
+            .unwrap_or(epoch);
         sim_ledger
             .ingest_attempt_receipt(
                 instance_id,
                 att,
-                epoch,
+                att_epoch,
                 true,
                 &Val::record([
                     ("status", Val::Str("succeeded".to_string())),
@@ -329,11 +335,17 @@ fn run_refund_receipt_lost_restart_sim(
         .insert(charge_ob.operation_id.business_key.clone());
 
     if let Some(att) = &charge_ob.last_attempt_id {
+        let att_epoch = bundle
+            .outbox
+            .iter()
+            .find(|row| &row.attempt_id == att)
+            .map(|row| row.fencing_epoch)
+            .unwrap_or(epoch);
         sim_ledger
             .ingest_attempt_receipt(
                 instance_id,
                 att,
-                epoch,
+                att_epoch,
                 true,
                 &Val::record([
                     ("status", Val::Str("succeeded".to_string())),
@@ -530,10 +542,17 @@ fn run_real_ttl_expiry_sim(
         rec_fields
             .entry("order_id".to_string())
             .or_insert_with(|| Val::Str(ob.operation_id.business_key.clone()));
-        rec_fields.insert("now_ms".to_string(), Val::Int(world.now_ms as i64));
+        rec_fields.insert(
+            "now_ms".to_string(),
+            Val::Int(world.now_ms.min(i64::MAX as u64) as i64),
+        );
         rec_fields.insert(
             "dedup_expires_ms".to_string(),
-            Val::Int(expires_at.unwrap_or(u64::MAX) as i64),
+            Val::Int(
+                expires_at
+                    .unwrap_or(i64::MAX as u64)
+                    .min(i64::MAX as u64) as i64,
+            ),
         );
 
         // Exercise early backoff attempts AND the final `max_attempts - 1` boundary so arbitrary
@@ -561,7 +580,10 @@ fn run_real_ttl_expiry_sim(
             }
             // Refresh `now_ms` inside recovery event on EVERY backoff attempt (closes P0-5!)
             let mut attempt_fields = rec_fields.clone();
-            attempt_fields.insert("now_ms".to_string(), Val::Int(world.now_ms as i64));
+            attempt_fields.insert(
+                "now_ms".to_string(),
+                Val::Int(world.now_ms.min(i64::MAX as u64) as i64),
+            );
             let attempt_ev = Val::Record(attempt_fields);
             let exec_res: Result<(usize, bool), MachineError> = {
                 let mut handler = SimHandler::new(instance_id, epoch, &mut sim_ledger, &mut world);

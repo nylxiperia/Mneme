@@ -70,8 +70,27 @@ pub struct EpistemicContext {
 }
 
 impl EpistemicContext {
+    pub const DEFAULT_MAX_EXACT_WORLDS: usize = 65_536;
+
+    /// Construct a snapshot-bound `EpistemicContext` with unified default budget (`65_536`).
+    /// Persisted ledger facts & aggregate counts are completed atomically inside `verify_takeover`
+    /// from the single `SnapshotBundle` (zero TOCTOU race and identical CLI/LSP behavior).
+    pub fn for_snapshot(
+        target_effect: EffectId,
+        query_effect: EffectId,
+        item_keys: Vec<String>,
+    ) -> Self {
+        Self {
+            target_effect,
+            query_effect,
+            item_keys,
+            exact_committed_count: None,
+            ledger_item_facts: BTreeMap::new(),
+            max_exact_worlds: Self::DEFAULT_MAX_EXACT_WORLDS,
+        }
+    }
+
     /// Build an `EpistemicContext` directly from persisted ledger events & obligations.
-    /// Automatically unions all ledger obligation keys for `target_effect` into `item_keys` if omitted.
     pub fn from_ledger(
         ledger: &Ledger,
         instance_id: &str,
@@ -87,7 +106,7 @@ impl EpistemicContext {
             item_keys,
             exact_committed_count,
             ledger_item_facts,
-            max_exact_worlds: 65_536,
+            max_exact_worlds: Self::DEFAULT_MAX_EXACT_WORLDS,
         })
     }
 }

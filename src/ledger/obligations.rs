@@ -7,7 +7,7 @@ use crate::ledger::outbox::{alloc_attempt_id_tx, append_event_tx, check_epoch_ex
 use crate::ledger::schema::Ledger;
 use crate::ledger::types::{
     ApprovalResolveOutcome, ExternalFactStatus, JournalEventType, LedgerError, LedgerObligationOp,
-    ObligationState, PublicFactKind,
+    ObligationState, PublicFactKind, checked_sql_i64,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -351,6 +351,7 @@ impl Ledger {
         op_key: &str,
         expires_ms: u64,
     ) -> Result<(), LedgerError> {
+        let expires_i64 = checked_sql_i64("expires_ms", expires_ms)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -379,7 +380,7 @@ impl Ledger {
             )
             .optional()?;
         if let Some((prev_op, prev_exp)) = existing {
-            if prev_op == op_key && prev_exp == (expires_ms as i64) {
+            if prev_op == op_key && prev_exp == expires_i64 {
                 tx.commit()?;
                 return Ok(());
             }
@@ -393,7 +394,7 @@ impl Ledger {
                 instance_id, correlation_id, op_key, status, expires_ms,
                 decision_payload_json, resolved_at_ms
              ) VALUES (?1, ?2, ?3, 'PENDING', ?4, NULL, NULL)",
-            params![instance_id, correlation_id, op_key, expires_ms as i64],
+            params![instance_id, correlation_id, op_key, expires_i64],
         )?;
         tx.commit()?;
         Ok(())
@@ -408,6 +409,7 @@ impl Ledger {
         decision_payload: &Val,
         now_ms: u64,
     ) -> Result<ApprovalResolveOutcome, LedgerError> {
+        let now_i64 = checked_sql_i64("now_ms", now_ms)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -447,12 +449,12 @@ impl Ledger {
             None => (None, None),
         };
 
-        if status == "EXPIRED" || now_ms > (expires_ms as u64) {
+        if status == "EXPIRED" || now_i64 > expires_ms {
             if status != "EXPIRED" {
                 tx.execute(
                     "UPDATE approvals SET status = 'EXPIRED', resolved_at_ms = ?1
                      WHERE instance_id = ?2 AND correlation_id = ?3",
-                    params![now_ms as i64, instance_id, correlation_id],
+                    params![now_i64, instance_id, correlation_id],
                 )?;
                 let seq = append_event_tx(
                     &tx,
@@ -563,6 +565,7 @@ impl Ledger {
         instance_id: &str,
         now_ms: u64,
     ) -> Result<usize, LedgerError> {
+        let now_i64 = checked_sql_i64("now_ms", now_ms)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -573,7 +576,7 @@ impl Ledger {
              ORDER BY correlation_id ASC",
         )?;
         let expired: Vec<(String, String)> = stmt
-            .query_map(params![instance_id, now_ms as i64], |r| {
+            .query_map(params![instance_id, now_i64], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -584,7 +587,7 @@ impl Ledger {
             tx.execute(
                 "UPDATE approvals SET status = 'EXPIRED', resolved_at_ms = ?1
                  WHERE instance_id = ?2 AND correlation_id = ?3",
-                params![now_ms as i64, instance_id, cid],
+                params![now_i64, instance_id, cid],
             )?;
             let ob_row: Option<(String, String)> = tx
                 .query_row(
@@ -1174,6 +1177,11 @@ fn spawn_compensation_child_in_tx(
         timestamp_ms,
     )?;
 
+    let dedup_exp_i64 = dedup_expires_ms
+        .map(|v| checked_sql_i64("dedup_expires_ms", v))
+        .transpose()?;
+    let ts_i64 = checked_sql_i64("timestamp_ms", timestamp_ms)?;
+
     tx.execute(
         "INSERT INTO obligations (
             instance_id, op_key, operation_id_json, effect_id, contract_ver, parent_op_key,
@@ -1191,9 +1199,9 @@ fn spawn_compensation_child_in_tx(
             serde_json::to_string(&ExternalFactStatus::None)?,
             input_digest,
             dedup_key,
-            dedup_expires_ms.map(|v| v as i64),
+            dedup_exp_i64,
             attempt_id.0,
-            timestamp_ms as i64,
+            ts_i64,
             seq as i64,
         ],
     )?;
@@ -1210,7 +1218,7 @@ fn spawn_compensation_child_in_tx(
             comp_effect_id.0,
             cur_epoch as i64,
             dedup_key,
-            dedup_expires_ms.map(|v| v as i64),
+            dedup_exp_i64,
             serde_json::to_string(comp_input)?,
         ],
     )?;

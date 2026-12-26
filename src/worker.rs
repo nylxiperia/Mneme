@@ -401,7 +401,17 @@ impl StdioWorkerClient {
         )?;
 
         let deadline = Instant::now() + Duration::from_millis(req_deadline_ms.clamp(50, 60_000));
-        self.send(&invoke)?;
+        if let Err(send_err) = self.send(&invoke) {
+            ledger.transition_obligation(
+                &req_instance_id,
+                req_epoch,
+                &req_op_id,
+                ObligationState::Unknown,
+                &Val::Str(format!("WORKER_DISPATCH_SEND_ERROR: {send_err:?}")),
+                now_ms,
+            )?;
+            return Err(send_err);
+        }
         let mut persisted_chunks = 0usize;
         let mut discarded_display_chunks = 0usize;
 
@@ -413,14 +423,14 @@ impl StdioWorkerClient {
                     instance_id: req_instance_id.clone(),
                     emitter_epoch: req_epoch,
                 });
-                let _ = ledger.transition_obligation(
+                ledger.transition_obligation(
                     &req_instance_id,
                     req_epoch,
                     &req_op_id,
                     ObligationState::Unknown,
                     &Val::Str("WORKER_DEADLINE_EXCEEDED".to_string()),
                     now_ms,
-                );
+                )?;
                 return Err(WorkerError::Timeout);
             }
 
@@ -432,17 +442,27 @@ impl StdioWorkerClient {
                         instance_id: req_instance_id.clone(),
                         emitter_epoch: req_epoch,
                     });
-                    let _ = ledger.transition_obligation(
+                    ledger.transition_obligation(
                         &req_instance_id,
                         req_epoch,
                         &req_op_id,
                         ObligationState::Unknown,
                         &Val::Str("WORKER_DEADLINE_EXCEEDED".to_string()),
                         now_ms,
-                    );
+                    )?;
                     return Err(WorkerError::Timeout);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    ledger.transition_obligation(
+                        &req_instance_id,
+                        req_epoch,
+                        &req_op_id,
+                        ObligationState::Unknown,
+                        &Val::Str(format!("WORKER_RECV_ERROR: {e:?}")),
+                        now_ms,
+                    )?;
+                    return Err(e);
+                }
             };
 
             match reply {
@@ -466,14 +486,19 @@ impl StdioWorkerClient {
                             req_attempt_id.0
                         )));
                     }
-                    let (stored_payload, _) = blobs
-                        .spill_and_pin_if_large(
-                            &payload,
-                            max_inline_bytes,
-                            86_400_000,
-                            &req_op_id.canonical_key(),
-                        )
-                        .map_err(|e| WorkerError::Io(format!("blob spill+pin stream: {e:?}")))?;
+                    let stored_payload = if decision_bearing {
+                        let (spilled, _) = blobs
+                            .spill_and_pin_if_large(
+                                &payload,
+                                max_inline_bytes,
+                                86_400_000,
+                                &req_op_id.canonical_key(),
+                            )
+                            .map_err(|e| WorkerError::Io(format!("blob spill+pin stream: {e:?}")))?;
+                        spilled
+                    } else {
+                        payload
+                    };
                     let res = ledger.record_stream_chunk(
                         &req_instance_id,
                         req_epoch,

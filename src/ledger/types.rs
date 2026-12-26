@@ -355,10 +355,30 @@ pub enum LedgerError {
     SnapshotConflict(String),
 }
 
+pub(crate) fn checked_sql_i64(field: &str, v: u64) -> Result<i64, LedgerError> {
+    i64::try_from(v).map_err(|_| {
+        LedgerError::InvalidTransition(format!(
+            "SQLITE_I64_OVERFLOW: `{field}` value {v} exceeds i64::MAX ({})",
+            i64::MAX
+        ))
+    })
+}
+
 impl From<rusqlite::Error> for LedgerError {
     fn from(e: rusqlite::Error) -> Self {
+        let is_busy = matches!(
+            e,
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked,
+                    ..
+                },
+                _
+            )
+        );
         let msg = e.to_string();
-        if msg.contains("SQLITE_BUSY") || msg.contains("database is locked") {
+        if is_busy || msg.contains("SQLITE_BUSY") || msg.contains("database is locked") {
             LedgerError::SnapshotConflict(msg)
         } else {
             LedgerError::Sql(msg)

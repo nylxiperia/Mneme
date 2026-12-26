@@ -174,7 +174,7 @@ fn main() -> ExitCode {
                 }
             };
             let ledger_opt = match ledger {
-                Some(ref p) => match Ledger::open_file(&PathBuf::from(p)) {
+                Some(ref p) => match Ledger::open_existing_read_only(&PathBuf::from(p)) {
                     Ok(l) => Some(l),
                     Err(e) => {
                         eprintln!("open ledger `{p}`: {e:?}");
@@ -273,11 +273,26 @@ fn main() -> ExitCode {
                 }
                 None => Vec::new(),
             };
-            let mut db = match Ledger::open_file(&PathBuf::from(&ledger)) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("open ledger: {e:?}");
+            let ledger_path = PathBuf::from(&ledger);
+            let mut db = if apply_cas {
+                if !ledger_path.is_file() {
+                    eprintln!("open ledger: file does not exist `{ledger}`");
                     return ExitCode::FAILURE;
+                }
+                match Ledger::open_file(&ledger_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("open ledger: {e:?}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                match Ledger::open_existing_read_only(&ledger_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("open ledger: {e:?}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             };
             let epi_ctx = match (target_effect, query_effect, items) {
@@ -288,19 +303,11 @@ fn main() -> ExitCode {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .collect();
-                    match EpistemicContext::from_ledger(
-                        &db,
-                        &instance,
+                    Some(EpistemicContext::for_snapshot(
                         EffectId(te),
                         EffectId(qe),
                         item_list,
-                    ) {
-                        Ok(c) => Some(c),
-                        Err(e) => {
-                            eprintln!("build epistemic context: {e:?}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    ))
                 }
                 _ => None,
             };
@@ -392,7 +399,7 @@ fn main() -> ExitCode {
             instance,
             op_key,
         } => {
-            let mut db = match Ledger::open_file(&PathBuf::from(&ledger)) {
+            let mut db = match Ledger::open_existing_read_only(&PathBuf::from(&ledger)) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("open ledger: {e:?}");

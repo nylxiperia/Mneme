@@ -583,17 +583,25 @@ pub fn verify_takeover(
     };
 
     // Mint unforgeable TakeoverTicket ONLY on Upgrade (bound to ledger_id + target Program::content_hash()!)
-    let takeover_ticket = if decision == RolloutDecision::Upgrade {
+    let mut takeover_ticket = None;
+    let decision = if decision == RolloutDecision::Upgrade {
         let next_cumulative_vow = effective_vow.merge(&new_prog.frozen_vow);
-        TakeoverTicket::mint(
+        match TakeoverTicket::mint(
             snapshot.clone(),
             new_prog.artifact_id.clone(),
             new_prog.content_hash(),
             &next_cumulative_vow,
-        )
-        .ok()
+        ) {
+            Ok(ticket) => {
+                takeover_ticket = Some(ticket);
+                RolloutDecision::Upgrade
+            }
+            Err(e) => RolloutDecision::Pin {
+                reason: format!("TAKEOVER_TICKET_MINT_ERROR: {e:?}"),
+            },
+        }
     } else {
-        None
+        decision
     };
 
     VerificationReport {

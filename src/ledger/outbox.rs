@@ -7,7 +7,7 @@ use crate::ledger::obligations::has_reconciliation_evidence_tx;
 use crate::ledger::schema::Ledger;
 use crate::ledger::types::{
     BatchWriteCmd, BatchWriteResult, ExternalFactStatus, JournalEventType, LedgerError,
-    ObligationState, ReceiptOutcome,
+    ObligationState, ReceiptOutcome, checked_sql_i64,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -478,6 +478,11 @@ fn record_initial_intent_in_tx(
         ));
     }
 
+    let dedup_exp_i64 = dedup_expires_ms
+        .map(|v| checked_sql_i64("dedup_expires_ms", v))
+        .transpose()?;
+    let ts_i64 = checked_sql_i64("timestamp_ms", timestamp_ms)?;
+
     let attempt_id = alloc_attempt_id_tx(tx, instance_id, effect_id)?;
     let seq = append_event_tx(
         tx,
@@ -509,9 +514,9 @@ fn record_initial_intent_in_tx(
             serde_json::to_string(&ExternalFactStatus::None)?,
             input_digest,
             dedup_key,
-            dedup_expires_ms.map(|v| v as i64),
+            dedup_exp_i64,
             attempt_id.0,
-            timestamp_ms as i64,
+            ts_i64,
             seq as i64,
         ],
     )?;
@@ -528,7 +533,7 @@ fn record_initial_intent_in_tx(
             effect_id.0,
             cur_epoch as i64,
             dedup_key,
-            dedup_expires_ms.map(|v| v as i64),
+            dedup_exp_i64,
             serde_json::to_string(input)?,
         ],
     )?;

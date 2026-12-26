@@ -282,15 +282,19 @@ fn handle_verify_takeover(id: lsp_server::RequestId, p: VerifyTakeoverParams) ->
         Err(e) => return err_response(id, ErrorCode::InvalidParams, format!("open ledger: {e:?}")),
     };
     let epistemic_ctx = match (p.target_effect, p.query_effect) {
-        (Some(te), Some(qe)) => Some(EpistemicContext {
-            target_effect: EffectId(te),
-            query_effect: EffectId(qe),
-            item_keys: p.items,
-            exact_committed_count: None,
-            ledger_item_facts: BTreeMap::new(),
-            max_exact_worlds: 4_096,
-        }),
-        _ => None,
+        (Some(te), Some(qe)) => Some(EpistemicContext::for_snapshot(
+            EffectId(te),
+            EffectId(qe),
+            p.items,
+        )),
+        (None, None) => None,
+        _ => {
+            return err_response(
+                id,
+                ErrorCode::InvalidParams,
+                "`target_effect` and `query_effect` must be provided together".to_string(),
+            );
+        }
     };
     let report = verify_takeover(
         &old_prog,

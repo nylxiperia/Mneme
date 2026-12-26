@@ -334,6 +334,13 @@ fn parse_verify(mut parser: lexopt::Parser) -> Result<CliCommand, String> {
     let (Some(old), Some(new), Some(ledger), Some(instance)) = (old, new, ledger, instance) else {
         return Err("Usage: mneme verify --old <old.mn|json> --new <new.mn|json> --ledger <db> --instance <id> [--args <json>] [--target-effect <eff> --query-effect <q> --items <csv>] [--apply-cas]".to_string());
     };
+    let has_any_epi = target_effect.is_some() || query_effect.is_some() || items.is_some();
+    if has_any_epi && (target_effect.is_none() || query_effect.is_none() || items.is_none()) {
+        return Err(
+            "`--target-effect`, `--query-effect`, and `--items` must be provided together"
+                .to_string(),
+        );
+    }
     Ok(CliCommand::Verify {
         old,
         new,

@@ -370,8 +370,33 @@ pub(super) fn check_l4_epistemic(
     }
 
     if !is_exact {
-        return L4Outcome::CollisionUnresolvable {
-            witness: direct_collision.expect("collision confirmed"),
+        // Sound truncated semantics:
+        // Only certify `CollisionUnresolvable` if a genuine two-world collision persists even
+        // AFTER applying ALL available pre-fetch queries! Otherwise return `UnknownDomain` (-> PIN)
+        // because migration sufficiency cannot be proven on a truncated world sample.
+        let mut full_obs = direct_obs_bits.clone();
+        if old_has_valid_query {
+            for (idx, key) in ctx.item_keys.iter().enumerate() {
+                if !direct_obs_bits.contains(&idx) && new_prog.retained_evidence_keys.contains(key)
+                {
+                    full_obs.push(idx);
+                }
+            }
+        }
+        if let Some(residual) = find_first_collision(
+            &worlds,
+            ctx,
+            &effective_vow.future_commitments,
+            &full_obs,
+            new_prog.retains_aggregate_summary,
+        ) {
+            return L4Outcome::CollisionUnresolvable { witness: residual };
+        }
+        return L4Outcome::UnknownDomain {
+            reason: format!(
+                "L4_TRUNCATED_PREFETCH_UNVERIFIED: direct collision detected within truncated sample ({} worlds), but full pre-fetch sufficiency could not be proven across full domain -> PIN",
+                worlds.len()
+            ),
         };
     }
 
