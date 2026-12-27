@@ -10,10 +10,12 @@ pub mod kinds;
 pub mod lexer;
 pub mod lower;
 pub mod parser;
+pub mod patch;
 
 pub use fmt::format_mneme;
 pub use kinds::{MnemeLang, SyntaxKind, SyntaxNode, SyntaxToken};
 pub use parser::{ParseOutput, SyntaxDiagnostic, parse};
+pub use patch::{SourcePatchOp, SourcePatchReceipt, SourcePatchSpec, apply_source_patch};
 
 use crate::ir::Program;
 use schemars::JsonSchema;

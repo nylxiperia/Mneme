@@ -12,10 +12,14 @@ use mneme::live::{
     run_live_workflow,
 };
 use mneme::lsp::run_lsp_stdio;
+use mneme::mcp::run_mcp_stdio;
 use mneme::scenarios::run_all_m1_scenarios;
 use mneme::schema::{FmtErrorReport, PatchErrorReport, export_schema};
 use mneme::sim::FaultSchedule;
-use mneme::syntax::{check_mneme, compile_mneme, format_mneme, load_program_auto};
+use mneme::syntax::{
+    SourcePatchSpec, apply_source_patch, check_mneme, compile_mneme, format_mneme,
+    load_program_auto,
+};
 use mneme::verify::{EpistemicContext, RolloutDecision, verify_takeover};
 use mneme::worker::{StdioWorkerClient, run_builtin_worker_stdio};
 use std::fs;
@@ -198,45 +202,90 @@ fn main() -> ExitCode {
             }
         }
         CliCommand::Patch { program, spec, out } => {
-            let prog = match load_program_auto(&program) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("load program error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let spec_val: PatchSpec = match fs::read_to_string(&spec)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("load patch spec error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match apply_semantic_patch(&prog, &spec_val) {
-                Ok((new_prog, receipt)) => {
-                    let serialized = match serde_json::to_string_pretty(&new_prog) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("serialize patched program: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if let Err(e) = atomic_write_file(&out, serialized.as_bytes()) {
-                        eprintln!("write patched program `{out}`: {e}");
+            let is_source_patch = PathBuf::from(&program)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mn"))
+                && PathBuf::from(&out)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mn"));
+            if is_source_patch {
+                let old_src = match fs::read_to_string(&program) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("read `{program}`: {e}");
                         return ExitCode::FAILURE;
                     }
-                    print_json(&receipt)
+                };
+                let spec_val: SourcePatchSpec = match fs::read_to_string(&spec)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("load source patch spec error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match apply_source_patch(&old_src, &spec_val) {
+                    Ok((patched_src, receipt)) => {
+                        if let Err(e) = atomic_write_file(&out, patched_src.as_bytes()) {
+                            eprintln!("write patched `.mn` `{out}`: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        print_json(&receipt)
+                    }
+                    Err(errors) => {
+                        let _ = print_json(&PatchErrorReport {
+                            schema_version: "mneme.patch_error.v1".to_string(),
+                            validated: false,
+                            errors,
+                        });
+                        ExitCode::from(2)
+                    }
                 }
-                Err(errors) => {
-                    let _ = print_json(&PatchErrorReport {
-                        schema_version: "mneme.patch_error.v1".to_string(),
-                        validated: false,
-                        errors,
-                    });
-                    ExitCode::from(2)
+            } else {
+                let prog = match load_program_auto(&program) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("load program error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let spec_val: PatchSpec = match fs::read_to_string(&spec)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("load patch spec error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match apply_semantic_patch(&prog, &spec_val) {
+                    Ok((new_prog, receipt)) => {
+                        let serialized = match serde_json::to_string_pretty(&new_prog) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("serialize patched program: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        if let Err(e) = atomic_write_file(&out, serialized.as_bytes()) {
+                            eprintln!("write patched program `{out}`: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                        print_json(&receipt)
+                    }
+                    Err(errors) => {
+                        let _ = print_json(&PatchErrorReport {
+                            schema_version: "mneme.patch_error.v1".to_string(),
+                            validated: false,
+                            errors,
+                        });
+                        ExitCode::from(2)
+                    }
                 }
             }
         }
@@ -702,6 +751,13 @@ fn main() -> ExitCode {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
                 eprintln!("lsp error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        CliCommand::Mcp => match run_mcp_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mcp error: {e}");
                 ExitCode::FAILURE
             }
         },

@@ -89,6 +89,7 @@ pub enum CliCommand {
         dry_run: bool,
     },
     Lsp,
+    Mcp,
     Schema {
         target: SchemaTarget,
         out: Option<String>,
@@ -107,7 +108,7 @@ pub enum CliCommand {
     WorkerMock(BuiltinWorkerOpts),
 }
 
-pub const USAGE: &str = "Usage: mneme <check|fmt|emit-ir|explain|patch|verify|simulate|blame|run|migrate|lsp|schema|eval-bench|demo-m1|bench-wal|worker-mock> [options]";
+pub const USAGE: &str = "Usage: mneme <check|fmt|emit-ir|explain|patch|verify|simulate|blame|run|migrate|lsp|mcp|schema|eval-bench|demo-m1|bench-wal|worker-mock> [options]";
 
 pub fn parse_cli() -> Result<CliCommand, String> {
     let mut parser = lexopt::Parser::from_env();
@@ -135,6 +136,7 @@ pub fn parse_cli() -> Result<CliCommand, String> {
         "run" => parse_run(parser),
         "migrate" => parse_migrate(parser),
         "lsp" => parse_no_args(parser, CliCommand::Lsp),
+        "mcp" => parse_no_args(parser, CliCommand::Mcp),
         "schema" => parse_schema(parser),
         "eval-bench" => parse_eval_bench(parser),
         "demo-m1" | "verify-m1" => parse_demo_m1(parser),

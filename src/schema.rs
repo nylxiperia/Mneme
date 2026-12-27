@@ -171,6 +171,14 @@ fn cli_schemas() -> BTreeMap<&'static str, Value> {
     m.insert("mneme.explain.v1", bounded_schema::<ExplainSliceReport>());
     m.insert("mneme.patch_spec.v1", bounded_schema::<PatchSpec>());
     m.insert("mneme.patch.v1", bounded_schema::<PatchReceipt>());
+    m.insert(
+        "mneme.source_patch_spec.v1",
+        bounded_schema::<crate::syntax::SourcePatchSpec>(),
+    );
+    m.insert(
+        "mneme.source_patch.v1",
+        bounded_schema::<crate::syntax::SourcePatchReceipt>(),
+    );
     m.insert("mneme.patch_error.v1", bounded_schema::<PatchErrorReport>());
     m.insert("mneme.verify.v1", bounded_schema::<VerificationReport>());
     m.insert("mneme.simulate.v1", bounded_schema::<SimulateReport>());

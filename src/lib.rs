@@ -19,6 +19,7 @@ pub mod live;
 #[cfg(feature = "lsp")]
 pub mod lsp;
 pub mod machine;
+pub mod mcp;
 #[cfg(feature = "demos")]
 pub mod scenarios;
 pub mod schema;

@@ -19,17 +19,18 @@
 
 > Core thesis: *What a living program must remember — and what it may safely forget or retire — is determined by the future commitments it has made to the world.*
 
-## Architecture (M1–M5)
+## Architecture (M1–M8)
 
-- **Surface Syntax (`.mn`) & Lossless CST** (`src/syntax/`): `rowan`-backed lexer, recursive-descent + Pratt parser, AST lowering, and canonical idempotent formatter (`mneme check`, `mneme fmt`, `mneme emit-ir`).
+- **Surface Syntax (`.mn`), Lossless CST & Source-Level Patcher** (`src/syntax/`): `rowan`-backed lexer, recursive-descent + Pratt parser, AST lowering, canonical idempotent formatter (`mneme check`, `mneme fmt`, `mneme emit-ir`), and comment-preserving CST source surgery (`src/syntax/patch.rs`, `mneme patch *.mn -> *.mn`).
 - **Typed ANF Core IR & Fuel-Bounded Deterministic Interpreter** (`src/ir/`, `src/machine/`): Pure value semantics, dedicated 3-way external `Outcome<T, E>` (forbidding `?` or wildcards from swallowing `Unknown`), flow-sensitive static validation (`src/ir/validate.rs`), reachability analysis (`src/ir/reachability.rs`), and unified causal replay (`src/machine/replay.rs`).
 - **SQLite WAL Durable Ledger & Ticket-Authorized Fencing CAS** (`src/ledger/`): Append-only journal, atomic obligation state machine, outbox & group commit (`apply_batch_with_savepoints`), approvals/streams, and strict zero-mutation read-only snapshot capture (`open_existing_read_only`).
-- **L0–L4 Cross-Version Takeover Verifier & Symbolic Engine** (`src/verify/`, `src/symbolic_l4.rs`, `src/sim.rs`):
+- **L0–L4 Cross-Version Takeover Verifier & Multi-Valued Symbolic Engine** (`src/verify/`, `src/symbolic_l4.rs`, `src/sim.rs`):
   - **L0/L1**: Static validation, cumulative frozen vow verification, and causal replay compatibility.
   - **L2**: Persistent ledger obligation conservation & reachable late/recovery disposition checks.
   - **L3**: Deterministic Fault Simulation (DST) against independent external-world oracles.
-  - **L4**: **Epistemic Fulfillment Conservation** (2-World Observational Indistinguishability + Minimal Pre-Fetch Witness Synthesis) via dual exact Bitmask (`N <= 16`) and `oxidd` BCDD Symbolic CEGAR (`N <= 256`) engines.
-- **LSP Server & Draft 2020-12 Schema Exporter** (`src/lsp/`, `src/schema.rs`): Pure-sync `lsp-server` stdio LSP (`mneme lsp`) with `mneme/verifyTakeover`, plus `mneme schema`.
+  - **L4**: **Epistemic Fulfillment Conservation** (2-World Observational Indistinguishability + Minimal Pre-Fetch Witness Synthesis) with zero-flag auto-derivation from `.mn` `frozen_vow`, binary exact Bitmask (`N <= 16`) & `oxidd` BCDD Symbolic CEGAR (`N <= 256`), plus generalized finite multi-state (`state_machine`) and cross-effect coupled (`coupled_invariant`) verification (`src/verify/l4_multivalue.rs`).
+- **Live Execution Engine & Automated Migration Executor** (`src/live.rs`): End-to-end `mneme run` (unified causal replay + live worker dispatch + compensation child dispatch + BlobRef symmetry) and `mneme migrate` (automated L4 pre-fetch execution → re-verification → atomic Fencing CAS).
+- **LSP Server, Zero-Dep MCP Server & Draft 2020-12 Schema Exporter** (`src/lsp/`, `src/mcp.rs`, `src/schema.rs`): Pure-sync `lsp-server` stdio LSP (`mneme lsp`), zero-extra-dependency JSON-RPC 2.0 stdio MCP server (`mneme mcp`), and `mneme schema`.
 - **Content-Addressed BlobStore & Polyglot Worker Protocol** (`src/blob.rs`, `src/worker/`, `sdk/python/`, `sdk/typescript/`): Bounded-line NDJSON stdio workers (`src/worker/stdio.rs`), unconditional bounded fan-out coordinator (`src/worker/fanout.rs`), built-in reference mock (`src/worker/mock.rs`), idempotency conformance checking, and Python + TypeScript SDKs.
 
 ## Prerequisites
@@ -81,6 +82,7 @@ cargo run --locked -- simulate --program <prog.mn|json> --ledger <db> --instance
 cargo run --locked -- blame --ledger <db> --instance <id> [--op-key <key>]
 cargo run --locked -- schema [--target all|program|worker|cli|grammar]
 cargo run --locked -- lsp
+cargo run --locked -- mcp
 
 # Built-in verification demos, WAL benchmark & cross-stack eval
 cargo run --locked -- demo-m1 --compact

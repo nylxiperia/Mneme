@@ -77,6 +77,10 @@ name = "m7_multivalue_and_auto_l4"
 path = "tests/m7_multivalue_and_auto_l4.rs"
 
 [[test]]
+name = "m8_source_patch_and_mcp"
+path = "tests/m8_source_patch_and_mcp.rs"
+
+[[test]]
 name = "wave0_p0_regressions"
 path = "tests/wave0_p0_regressions.rs"
 required-features = ["cli"]
