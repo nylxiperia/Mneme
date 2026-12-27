@@ -315,7 +315,7 @@ fn parse_patch(mut parser: lexopt::Parser) -> Result<CliCommand, String> {
         }
     }
     let (Some(program), Some(spec), Some(out)) = (program, spec, out) else {
-        return Err("Usage: mneme patch --program <in.mn|json> --spec <patch.json> --out <out.json>".to_string());
+        return Err("Usage: mneme patch --program <in.mn|json> --spec <patch.json> --out <out.mn|json>".to_string());
     };
     Ok(CliCommand::Patch { program, spec, out })
 }

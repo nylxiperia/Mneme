@@ -422,20 +422,414 @@ fn m7_multivalued_symbolic_oxidd_bcdd_handles_1m_world_4state_space() {
         matches!(
             ok_out,
             MultiValuedL4Outcome::SufficientExact {
+                worlds_checked: 1_048_576,
                 engine: "multivalued-oxidd-bcdd",
-                ..
             }
         ),
-        "expected symbolic BCDD SufficientExact, got {ok_out:?}"
+        "expected symbolic BCDD SufficientExact with exact worlds_checked=4^10, got {ok_out:?}"
     );
 
-    // B. If ord-3 is NOT observed and no old query exists, symbolic BCDD extracts concrete 2-world witness!
+    // B. If ord-3 is NOT observed and no old query exists, symbolic BCDD extracts concrete 2-world witness
+    //    with exact #SAT counts (3 observed -> 7 unobserved vars -> 4^7 = 16,384 indistinguishable worlds, 2 bits)!
     let col_out = check_l4_multivalued(&vars, &[], &events, &[0, 1, 2], &[], 1_024);
     match col_out {
         MultiValuedL4Outcome::CollisionUnresolvable { witness } => {
             assert_eq!(witness.future_event, "cancel(ord-3)");
             assert_ne!(witness.required_action_w1, witness.required_action_w2);
+            assert_eq!(witness.indistinguishable_world_count, 16_384);
+            assert_eq!(witness.additional_bits_required, 2);
+            assert_eq!(witness.total_bits_required, 2);
         }
         other => panic!("expected symbolic CollisionUnresolvable witness, got {other:?}"),
     }
+}
+
+#[test]
+fn m7_audit_persisted_fact_dropped_from_retain_evidence_and_unbound_query_must_reject() {
+    const V1_WITH_QUERIES: &str = r#"
+artifact "m7-audit-v1";
+semantics 1;
+fuel 10000;
+
+effect "billing.query" read_only { version: 1 }
+effect "shipping.query" read_only { version: 1 }
+effect "audit.ping" read_only { version: 1 }
+
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+    reconcile: "billing.query",
+}
+
+effect "shipping.ship" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("ship_key", 86400000),
+    reconcile: "shipping.query",
+}
+
+retain_queries ["billing.query", "shipping.query", "audit.ping"];
+retain_evidence ["ord-1"];
+
+workflow run(order_id) {
+    return Ok(order_id);
+}
+
+frozen_vow "vow:m7-audit-v1" {
+    commitment state_machine("billing.charge", ["NotApplied", "Authorized", "Captured", "Refunded"], ["ord-1"]);
+    commitment coupled_invariant("shipping.ship", "Shipped", "billing.charge", "Captured", ["ord-1"]);
+}
+"#;
+
+    // B-P0-01: Drops `ord-1` from `retain_evidence` AND retires `billing.query` + `shipping.query`.
+    // B-P0-02: Retains unrelated `audit.ping` read-only query AND keeps `billing.query` in `retain_queries`
+    //          WITHOUT binding `reconcile: "billing.query"` on `billing.charge`!
+    const V2_DROP_EVIDENCE_AND_UNBOUND_QUERY: &str = r#"
+artifact "m7-audit-v2";
+semantics 1;
+fuel 10000;
+
+effect "billing.query" read_only { version: 1 }
+effect "audit.ping" read_only { version: 1 }
+
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+}
+
+effect "shipping.ship" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("ship_key", 86400000),
+}
+
+retain_queries ["billing.query", "audit.ping"];
+retain_evidence [];
+
+workflow run(order_id) {
+    return Ok(order_id);
+}
+
+frozen_vow "vow:m7-audit-v2" {
+    commitment state_machine("billing.charge", ["NotApplied", "Authorized", "Captured", "Refunded"], ["ord-1"]);
+    commitment coupled_invariant("shipping.ship", "Shipped", "billing.charge", "Captured", ["ord-1"]);
+}
+"#;
+
+    let v1 = compile_mneme(V1_WITH_QUERIES).expect("compile v1");
+    let v2 = compile_mneme(V2_DROP_EVIDENCE_AND_UNBOUND_QUERY).expect("compile v2");
+
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance_for_program("inst-audit-p0", &v1, 100)
+        .expect("create");
+    // Record both Shipped and Captured in ledger; v2 does NOT retain `ord-1` evidence and unbinds `billing.query`.
+    let ship_op = OperationId::new("inst-audit-p0", "shipping.ship", "ord-1");
+    ledger
+        .record_public_fact(
+            "inst-audit-p0",
+            1,
+            Some(&ship_op),
+            Some(&EffectId("shipping.ship".to_string())),
+            PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("ord-1".to_string())),
+                ("state", Val::Str("Shipped".to_string())),
+            ]),
+            110,
+        )
+        .expect("record Shipped");
+    let pay_op = OperationId::new("inst-audit-p0", "billing.charge", "ord-1");
+    ledger
+        .record_public_fact(
+            "inst-audit-p0",
+            1,
+            Some(&pay_op),
+            Some(&EffectId("billing.charge".to_string())),
+            PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("ord-1".to_string())),
+                ("state", Val::Str("Captured".to_string())),
+            ]),
+            115,
+        )
+        .expect("record Captured");
+
+    let rep = verify_takeover(
+        &v1,
+        &v2,
+        &[Val::Str("ord-1".to_string())],
+        &mut ledger,
+        "inst-audit-p0",
+        None,
+    );
+    assert!(
+        matches!(rep.decision, RolloutDecision::Reject { .. }),
+        "dropped retain_evidence + unbound query MUST REJECT even with persisted ledger facts, got: {:?}",
+        rep.decision
+    );
+    assert!(rep.takeover_ticket.is_none());
+}
+
+#[test]
+fn m7_audit_receipt_conflict_invalidates_prior_committed_multistate_fact() {
+    const V1_SM: &str = r#"
+artifact "m7-conflict-v1";
+semantics 1;
+fuel 10000;
+
+effect "billing.query" read_only { version: 1 }
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+    reconcile: "billing.query",
+}
+
+retain_queries ["billing.query"];
+retain_evidence ["ord-1"];
+
+workflow run(order_id) {
+    perform @s_chg "billing.charge"(order_id, {
+        item_key: order_id,
+        idemp_key: "k-ord-1",
+    }) -> out;
+    match out {
+        Committed(v) => return Ok(v);
+        Failed(e) => return Err(e);
+        Unknown(_op) => return Err("unknown");
+    }
+}
+
+on_late_event(ev, op_ref) {
+    obligation @s_set settle(op_ref) -> _;
+    return unit;
+}
+
+frozen_vow "vow:m7-conflict-v1" {
+    commitment state_machine("billing.charge", ["NotApplied", "Authorized", "Captured", "Refunded"], ["ord-1"]);
+}
+"#;
+
+    const V2_SM_RETIRE: &str = r#"
+artifact "m7-conflict-v2";
+semantics 1;
+fuel 10000;
+
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+}
+
+retain_queries [];
+retain_evidence ["ord-1"];
+
+workflow run(order_id) {
+    perform @s_chg "billing.charge"(order_id, {
+        item_key: order_id,
+        idemp_key: "k-ord-1",
+    }) -> out;
+    match out {
+        Committed(v) => return Ok(v);
+        Failed(e) => return Err(e);
+        Unknown(_op) => return Err("unknown");
+    }
+}
+
+on_late_event(ev, op_ref) {
+    obligation @s_set settle(op_ref) -> _;
+    return unit;
+}
+
+frozen_vow "vow:m7-conflict-v2" {
+    commitment state_machine("billing.charge", ["NotApplied", "Authorized", "Captured", "Refunded"], ["ord-1"]);
+}
+"#;
+
+    let v1 = compile_mneme(V1_SM).expect("compile v1");
+    let v2 = compile_mneme(V2_SM_RETIRE).expect("compile v2");
+    let mut ledger = Ledger::open_in_memory().expect("mem");
+    ledger
+        .create_instance_for_program("inst-conflict", &v1, 100)
+        .expect("create");
+    let pay_op = OperationId::new("inst-conflict", "billing.charge", "ord-1");
+    let (_, att) = ledger
+        .record_initial_intent(
+            "inst-conflict",
+            1,
+            &pay_op,
+            &EffectId("billing.charge".to_string()),
+            1,
+            None,
+            &Val::record([
+                ("item_key", Val::Str("ord-1".to_string())),
+                ("idemp_key", Val::Str("k-ord-1".to_string())),
+            ]),
+            Some("k-ord-1"),
+            Some(86_400_000),
+            105,
+        )
+        .expect("intent");
+    // 1. Committed receipt asserts state="Captured"
+    ledger
+        .ingest_attempt_receipt(
+            "inst-conflict",
+            &att,
+            1,
+            true,
+            &Val::record([
+                ("item_key", Val::Str("ord-1".to_string())),
+                ("state", Val::Str("Captured".to_string())),
+            ]),
+            110,
+        )
+        .expect("commit receipt");
+    // 2. Conflicting receipt (committed=false on same attempt_id) emits ReceiptConflict and invalidates Captured!
+    ledger
+        .ingest_attempt_receipt(
+            "inst-conflict",
+            &att,
+            1,
+            false,
+            &Val::Str("conflicting worker receipt".to_string()),
+            120,
+        )
+        .expect("conflict receipt");
+
+    let rep_after_conflict = verify_takeover(
+        &v1,
+        &v2,
+        &[Val::Str("ord-1".to_string())],
+        &mut ledger,
+        "inst-conflict",
+        None,
+    );
+    assert!(
+        matches!(rep_after_conflict.decision, RolloutDecision::Migrate { .. }),
+        "ReceiptConflict must invalidate prior committed state and require Migrate, got: {:?}",
+        rep_after_conflict.decision
+    );
+
+    // 3. Explicit post-conflict PreFetchedEvidence restores certainty -> Upgrade!
+    ledger
+        .record_public_fact(
+            "inst-conflict",
+            1,
+            Some(&pay_op),
+            Some(&EffectId("billing.charge".to_string())),
+            PublicFactKind::PreFetchedEvidence,
+            &Val::record([
+                ("item_key", Val::Str("ord-1".to_string())),
+                ("state", Val::Str("Captured".to_string())),
+            ]),
+            130,
+        )
+        .expect("record reconciled evidence");
+    let rep_resolved = verify_takeover(
+        &v1,
+        &v2,
+        &[Val::Str("ord-1".to_string())],
+        &mut ledger,
+        "inst-conflict",
+        None,
+    );
+    assert_eq!(rep_resolved.decision, RolloutDecision::Upgrade);
+}
+
+#[test]
+fn m7_audit_rejects_duplicate_states_conflicting_domains_and_oob_var_indices() {
+    // Duplicate state names in `state_machine`
+    const DUP_STATES: &str = r#"
+artifact "m7-dup-states";
+semantics 1;
+fuel 10000;
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+}
+workflow run(x) { return Ok(x); }
+frozen_vow "vow:dup" {
+    commitment state_machine("billing.charge", ["A", "A"], ["ord-1"]);
+}
+"#;
+    let chk_dup = check_mneme(DUP_STATES);
+    assert!(!chk_dup.ok, "duplicate state names must fail static check");
+
+    // Conflicting domains for the same effect
+    const CONFLICT_DOMAINS: &str = r#"
+artifact "m7-conflict-domains";
+semantics 1;
+fuel 10000;
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+}
+workflow run(x) { return Ok(x); }
+frozen_vow "vow:conflict" {
+    commitment state_machine("billing.charge", ["A", "B"], ["ord-1"]);
+    commitment state_machine("billing.charge", ["A", "C"], ["ord-2"]);
+}
+"#;
+    let chk_conf = check_mneme(CONFLICT_DOMAINS);
+    assert!(!chk_conf.ok, "conflicting state_machine domains must fail static check");
+
+    // B-P2-03: Out-of-bounds retained_obs_vars / old_queryable_vars return Inconsistent (no panic)
+    let vars = vec![StateVarSpec {
+        effect: EffectId("billing.charge".to_string()),
+        item_key: "ord-1".to_string(),
+        states: vec!["NotApplied".to_string(), "Captured".to_string()],
+        query_effect: None,
+    }];
+    let events = vec![MultiValuedFutureEvent::PerVarAction {
+        event_name: "cancel".to_string(),
+        var_idx: 0,
+        action_by_state: vec!["NO_OP".to_string(), "REFUND".to_string()],
+    }];
+    assert!(matches!(
+        check_l4_multivalued(&vars, &[], &events, &[99], &[], DEFAULT_MAX_MULTIVALUED_WORLDS),
+        MultiValuedL4Outcome::Inconsistent { .. }
+    ));
+    assert!(matches!(
+        check_l4_multivalued(&vars, &[], &events, &[], &[99], DEFAULT_MAX_MULTIVALUED_WORLDS),
+        MultiValuedL4Outcome::Inconsistent { .. }
+    ));
+}
+
+#[cfg(feature = "worker-process")]
+#[test]
+fn m7_audit_extract_query_fact_typed_supports_multistate_and_rejects_mismatched_key() {
+    use mneme::live::{ExtractedQueryFact, extract_query_fact_typed};
+
+    let state_rec = Val::record([
+        ("item_key", Val::Str("ord-1".to_string())),
+        ("state", Val::Str("Captured".to_string())),
+    ]);
+    assert_eq!(
+        extract_query_fact_typed(&state_rec, "ord-1"),
+        Ok(ExtractedQueryFact::State("Captured".to_string()))
+    );
+
+    let bin_rec = Val::record([
+        ("order_id", Val::Str("ord-1".to_string())),
+        ("committed", Val::Bool(true)),
+    ]);
+    assert_eq!(
+        extract_query_fact_typed(&bin_rec, "ord-1"),
+        Ok(ExtractedQueryFact::Binary(true))
+    );
+
+    let mismatch = Val::record([
+        ("item_key", Val::Str("ord-999".to_string())),
+        ("state", Val::Str("Captured".to_string())),
+    ]);
+    assert!(
+        extract_query_fact_typed(&mismatch, "ord-1")
+            .expect_err("mismatched item_key must fail")
+            .contains("QUERY_ITEM_KEY_MISMATCH")
+    );
 }

@@ -1,14 +1,18 @@
 //! M8 Lossless Source-Level `.mn` CST Patcher (`mneme patch` on `.mn` -> `.mn`).
 //!
-//! Performs deterministic, comment-preserving structural edits directly on the `rowan` CST of a
-//! `.mn` source file, formats canonically (`format_mneme`), and enforces full compilation +
-//! `Program::static_validate()` before returning the patched `.mn` source and BLAKE3 receipt.
+//! Performs deterministic structural edits directly on the `rowan` CST of a `.mn` source file
+//! (preserving untouched declarations and top-level comments), validates each replacement snippet
+//! against its declared syntax kind & target identity, overwrites ALL duplicate `retain_*` nodes,
+//! formats canonically (`format_mneme`), computes real IR-level `semantic_diff`, and enforces
+//! full compilation + `Program::static_validate()` + operation postconditions before returning.
 
+use crate::ir::Program;
 use crate::syntax::kinds::{SyntaxKind, SyntaxNode, SyntaxToken};
 use crate::syntax::lexer::decode_string_literal;
 use crate::syntax::{compile_mneme, format_mneme, parse};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -84,6 +88,13 @@ fn first_string_value(node: &SyntaxNode) -> Option<String> {
     decode_string_literal(tok.text()).ok()
 }
 
+fn first_ident_value(node: &SyntaxNode) -> Option<String> {
+    non_trivia_tokens(node)
+        .into_iter()
+        .find(|t| t.kind() == SyntaxKind::IDENT)
+        .map(|t| t.text().to_string())
+}
+
 fn quote_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
@@ -103,16 +114,32 @@ fn replace_range(src: &str, range: rowan::TextRange, replacement: &str) -> Strin
     out
 }
 
+/// Replace the first matching node with `replacement` and delete ALL subsequent matching nodes
+/// in reverse byte-offset order so multi-declaration `retain_*` unions are overwritten cleanly (closes C-P1-01!).
+fn replace_first_and_remove_rest(
+    src: &str,
+    nodes: &[SyntaxNode],
+    replacement: &str,
+) -> String {
+    let mut cur = src.to_string();
+    for (idx, node) in nodes.iter().enumerate().rev() {
+        let rep = if idx == 0 { replacement } else { "" };
+        cur = replace_range(&cur, node.text_range(), rep);
+    }
+    cur
+}
+
 fn find_header(root: &SyntaxNode, kw: SyntaxKind) -> Option<SyntaxNode> {
     root.children()
         .filter(|n| n.kind() == SyntaxKind::HEADER_ITEM)
         .find(|n| non_trivia_tokens(n).first().map(SyntaxToken::kind) == Some(kw))
 }
 
-fn find_retain(root: &SyntaxNode, kw: SyntaxKind) -> Option<SyntaxNode> {
+fn find_all_retains(root: &SyntaxNode, kw: SyntaxKind) -> Vec<SyntaxNode> {
     root.children()
         .filter(|n| n.kind() == SyntaxKind::RETAIN_DECL)
-        .find(|n| non_trivia_tokens(n).first().map(SyntaxToken::kind) == Some(kw))
+        .filter(|n| non_trivia_tokens(n).first().map(SyntaxToken::kind) == Some(kw))
+        .collect()
 }
 
 fn find_effect(root: &SyntaxNode, effect_id: &str) -> Option<SyntaxNode> {
@@ -124,12 +151,7 @@ fn find_effect(root: &SyntaxNode, effect_id: &str) -> Option<SyntaxNode> {
 fn find_pure_fn(root: &SyntaxNode, name: &str) -> Option<SyntaxNode> {
     root.children()
         .filter(|n| n.kind() == SyntaxKind::PURE_FN_DECL)
-        .find(|n| {
-            non_trivia_tokens(n)
-                .into_iter()
-                .find(|t| t.kind() == SyntaxKind::IDENT)
-                .is_some_and(|t| t.text() == name)
-        })
+        .find(|n| first_ident_value(n).as_deref() == Some(name))
 }
 
 fn find_handler(root: &SyntaxNode, kw: SyntaxKind) -> Option<SyntaxNode> {
@@ -138,8 +160,48 @@ fn find_handler(root: &SyntaxNode, kw: SyntaxKind) -> Option<SyntaxNode> {
         .find(|n| non_trivia_tokens(n).first().map(SyntaxToken::kind) == Some(kw))
 }
 
+/// Validate that a replacement snippet parses cleanly as EXACTLY ONE top-level node of `expected_kind`
+/// with no stray trailing tokens or injected extra declarations (closes C-P1-02!).
+fn validate_single_top_level_snippet(
+    snippet: &str,
+    expected_kind: SyntaxKind,
+    label: &str,
+) -> Result<SyntaxNode, String> {
+    let parsed = parse(snippet);
+    if !parsed.errors.is_empty() {
+        return Err(format!(
+            "PATCH_SNIPPET_INVALID ({label}): parse error: {}",
+            parsed
+                .errors
+                .iter()
+                .map(|d| format!("{}:{}: {}", d.line, d.col, d.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    let stray_toks = non_trivia_tokens(&parsed.root);
+    if !stray_toks.is_empty() {
+        return Err(format!(
+            "PATCH_SNIPPET_INVALID ({label}): unexpected top-level tokens outside declaration"
+        ));
+    }
+    let children: Vec<SyntaxNode> = parsed.root.children().collect();
+    if children.len() != 1 || children[0].kind() != expected_kind {
+        return Err(format!(
+            "PATCH_SNIPPET_INVALID ({label}): snippet must contain exactly 1 `{expected_kind:?}` declaration (found {})",
+            children.len()
+        ));
+    }
+    Ok(children.into_iter().next().expect("checked len == 1"))
+}
+
 /// Insert a new top-level declaration right after the last node matching `anchor_kinds`, or at end.
-fn insert_after_last(src: &str, root: &SyntaxNode, anchor_kinds: &[SyntaxKind], snippet: &str) -> String {
+fn insert_after_last(
+    src: &str,
+    root: &SyntaxNode,
+    anchor_kinds: &[SyntaxKind],
+    snippet: &str,
+) -> String {
     if let Some(last) = root
         .children()
         .filter(|n| anchor_kinds.contains(&n.kind()))
@@ -163,7 +225,7 @@ fn insert_after_last(src: &str, root: &SyntaxNode, anchor_kinds: &[SyntaxKind], 
     }
 }
 
-fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), String> {
+fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<String, String> {
     let parsed = parse(src);
     if !parsed.errors.is_empty() {
         return Err(format!(
@@ -185,7 +247,7 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
             } else {
                 format!("{line}\n{src}")
             };
-            Ok((next, format!("set artifact = \"{artifact_id}\"")))
+            Ok(next)
         }
         SourcePatchOp::SetFuel { fuel } => {
             let line = format!("fuel {fuel};");
@@ -194,54 +256,79 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
             } else {
                 insert_after_last(src, root, &[SyntaxKind::HEADER_ITEM], &line)
             };
-            Ok((next, format!("set fuel = {fuel}")))
+            Ok(next)
         }
         SourcePatchOp::SetRetainQueries { queries } => {
             let line = format!("retain_queries {};", format_str_list(queries));
-            let next = if let Some(node) = find_retain(root, SyntaxKind::KW_RETAIN_QUERIES) {
-                replace_range(src, node.text_range(), &line)
+            let nodes = find_all_retains(root, SyntaxKind::KW_RETAIN_QUERIES);
+            let next = if !nodes.is_empty() {
+                replace_first_and_remove_rest(src, &nodes, &line)
             } else {
                 insert_after_last(
                     src,
                     root,
-                    &[SyntaxKind::RETAIN_DECL, SyntaxKind::EFFECT_DECL, SyntaxKind::HEADER_ITEM],
+                    &[
+                        SyntaxKind::RETAIN_DECL,
+                        SyntaxKind::EFFECT_DECL,
+                        SyntaxKind::HEADER_ITEM,
+                    ],
                     &line,
                 )
             };
-            Ok((next, format!("set retain_queries = {queries:?}")))
+            Ok(next)
         }
         SourcePatchOp::SetRetainEvidence { keys } => {
             let line = format!("retain_evidence {};", format_str_list(keys));
-            let next = if let Some(node) = find_retain(root, SyntaxKind::KW_RETAIN_EVIDENCE) {
-                replace_range(src, node.text_range(), &line)
+            let nodes = find_all_retains(root, SyntaxKind::KW_RETAIN_EVIDENCE);
+            let next = if !nodes.is_empty() {
+                replace_first_and_remove_rest(src, &nodes, &line)
             } else {
                 insert_after_last(
                     src,
                     root,
-                    &[SyntaxKind::RETAIN_DECL, SyntaxKind::EFFECT_DECL, SyntaxKind::HEADER_ITEM],
+                    &[
+                        SyntaxKind::RETAIN_DECL,
+                        SyntaxKind::EFFECT_DECL,
+                        SyntaxKind::HEADER_ITEM,
+                    ],
                     &line,
                 )
             };
-            Ok((next, format!("set retain_evidence = {keys:?}")))
+            Ok(next)
         }
         SourcePatchOp::SetRetainAggregate { retain } => {
             let line = format!("retain_aggregate {retain};");
-            let next = if let Some(node) = find_retain(root, SyntaxKind::KW_RETAIN_AGGREGATE) {
-                replace_range(src, node.text_range(), &line)
+            let nodes = find_all_retains(root, SyntaxKind::KW_RETAIN_AGGREGATE);
+            let next = if !nodes.is_empty() {
+                replace_first_and_remove_rest(src, &nodes, &line)
             } else {
                 insert_after_last(
                     src,
                     root,
-                    &[SyntaxKind::RETAIN_DECL, SyntaxKind::EFFECT_DECL, SyntaxKind::HEADER_ITEM],
+                    &[
+                        SyntaxKind::RETAIN_DECL,
+                        SyntaxKind::EFFECT_DECL,
+                        SyntaxKind::HEADER_ITEM,
+                    ],
                     &line,
                 )
             };
-            Ok((next, format!("set retain_aggregate = {retain}")))
+            Ok(next)
         }
         SourcePatchOp::ReplaceEffect {
             effect_id,
             decl_source,
         } => {
+            let snippet_node =
+                validate_single_top_level_snippet(decl_source, SyntaxKind::EFFECT_DECL, "replace_effect")?;
+            let declared_id = first_string_value(&snippet_node).ok_or_else(|| {
+                "PATCH_SNIPPET_INVALID (replace_effect): missing effect string id".to_string()
+            })?;
+            if declared_id != *effect_id {
+                return Err(format!(
+                    "PATCH_IDENTITY_MISMATCH (replace_effect): target effect_id `{effect_id}` != snippet effect `{declared_id}`"
+                ));
+            }
             let next = if let Some(node) = find_effect(root, effect_id) {
                 replace_range(src, node.text_range(), decl_source.trim())
             } else {
@@ -252,29 +339,47 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
                     decl_source,
                 )
             };
-            Ok((next, format!("upsert effect \"{effect_id}\"")))
+            Ok(next)
         }
         SourcePatchOp::RemoveEffect { effect_id } => {
             let Some(node) = find_effect(root, effect_id) else {
                 return Err(format!("effect `{effect_id}` not found in source"));
             };
-            let next = replace_range(src, node.text_range(), "");
-            Ok((next, format!("remove effect \"{effect_id}\"")))
+            Ok(replace_range(src, node.text_range(), ""))
         }
         SourcePatchOp::ReplacePureFn { name, fn_source } => {
+            let snippet_node =
+                validate_single_top_level_snippet(fn_source, SyntaxKind::PURE_FN_DECL, "replace_pure_fn")?;
+            let declared_name = first_ident_value(&snippet_node).ok_or_else(|| {
+                "PATCH_SNIPPET_INVALID (replace_pure_fn): missing function name".to_string()
+            })?;
+            if declared_name != *name {
+                return Err(format!(
+                    "PATCH_IDENTITY_MISMATCH (replace_pure_fn): target name `{name}` != snippet fn `{declared_name}`"
+                ));
+            }
             let next = if let Some(node) = find_pure_fn(root, name) {
                 replace_range(src, node.text_range(), fn_source.trim())
             } else {
                 insert_after_last(
                     src,
                     root,
-                    &[SyntaxKind::PURE_FN_DECL, SyntaxKind::RETAIN_DECL, SyntaxKind::EFFECT_DECL],
+                    &[
+                        SyntaxKind::PURE_FN_DECL,
+                        SyntaxKind::RETAIN_DECL,
+                        SyntaxKind::EFFECT_DECL,
+                    ],
                     fn_source,
                 )
             };
-            Ok((next, format!("upsert pure fn `{name}`")))
+            Ok(next)
         }
         SourcePatchOp::ReplaceWorkflow { workflow_source } => {
+            validate_single_top_level_snippet(
+                workflow_source,
+                SyntaxKind::WORKFLOW_DECL,
+                "replace_workflow",
+            )?;
             let next = if let Some(node) = root
                 .children()
                 .find(|n| n.kind() == SyntaxKind::WORKFLOW_DECL)
@@ -284,11 +389,15 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
                 insert_after_last(
                     src,
                     root,
-                    &[SyntaxKind::PURE_FN_DECL, SyntaxKind::RETAIN_DECL, SyntaxKind::EFFECT_DECL],
+                    &[
+                        SyntaxKind::PURE_FN_DECL,
+                        SyntaxKind::RETAIN_DECL,
+                        SyntaxKind::EFFECT_DECL,
+                    ],
                     workflow_source,
                 )
             };
-            Ok((next, "replace workflow".to_string()))
+            Ok(next)
         }
         SourcePatchOp::ReplaceHandler {
             kind,
@@ -303,6 +412,19 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
                     ));
                 }
             };
+            let snippet_node = validate_single_top_level_snippet(
+                handler_source,
+                SyntaxKind::HANDLER_DECL,
+                "replace_handler",
+            )?;
+            let actual_kw = non_trivia_tokens(&snippet_node)
+                .first()
+                .map(SyntaxToken::kind);
+            if actual_kw != Some(kw) {
+                return Err(format!(
+                    "PATCH_IDENTITY_MISMATCH (replace_handler): target kind `{kind}` != snippet handler `{actual_kw:?}`"
+                ));
+            }
             let next = if let Some(node) = find_handler(root, kw) {
                 replace_range(src, node.text_range(), handler_source.trim())
             } else {
@@ -313,10 +435,24 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
                     handler_source,
                 )
             };
-            Ok((next, format!("upsert handler `{kind}`")))
+            Ok(next)
         }
         SourcePatchOp::AppendVowRule { rule_source } => {
             let rule = rule_source.trim();
+            // Validate rule snippet parses as EXACTLY ONE VOW_RULE inside a wrapper vow block!
+            let probe = format!("frozen_vow \"__probe\" {{\n    {rule}\n}}");
+            let vow_node =
+                validate_single_top_level_snippet(&probe, SyntaxKind::VOW_DECL, "append_vow_rule")?;
+            let rules: Vec<SyntaxNode> = vow_node
+                .children()
+                .filter(|c| c.kind() == SyntaxKind::VOW_RULE)
+                .collect();
+            if rules.len() != 1 {
+                return Err(format!(
+                    "PATCH_SNIPPET_INVALID (append_vow_rule): expected exactly 1 vow rule, found {}",
+                    rules.len()
+                ));
+            }
             let next = if let Some(vow_node) = root
                 .children()
                 .filter(|n| n.kind() == SyntaxKind::VOW_DECL)
@@ -346,13 +482,156 @@ fn apply_single_op(src: &str, op: &SourcePatchOp) -> Result<(String, String), St
                     &block,
                 )
             };
-            Ok((next, format!("append vow rule `{rule}`")))
+            Ok(next)
         }
     }
 }
 
-/// Apply an atomic lossless `.mn` CST source patch, format canonically, and validate via full
-/// compilation + `Program::static_validate()` before returning `(formatted_source, receipt)`.
+/// Compute real structural before/after IR semantic diff (closes C-P1-02!).
+fn compute_ir_semantic_diff(old: &Program, new: &Program) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if old.artifact_id != new.artifact_id {
+        diffs.push(format!(
+            "artifact_id: `{}` -> `{}`",
+            old.artifact_id.0, new.artifact_id.0
+        ));
+    }
+    if old.fuel_limit != new.fuel_limit {
+        diffs.push(format!("fuel_limit: {} -> {}", old.fuel_limit, new.fuel_limit));
+    }
+    if old.retained_queries != new.retained_queries {
+        diffs.push(format!(
+            "retained_queries: {:?} -> {:?}",
+            old.retained_queries.iter().map(|e| &e.0).collect::<Vec<_>>(),
+            new.retained_queries.iter().map(|e| &e.0).collect::<Vec<_>>()
+        ));
+    }
+    if old.retained_evidence_keys != new.retained_evidence_keys {
+        diffs.push(format!(
+            "retained_evidence_keys: {:?} -> {:?}",
+            old.retained_evidence_keys, new.retained_evidence_keys
+        ));
+    }
+    if old.retains_aggregate_summary != new.retains_aggregate_summary {
+        diffs.push(format!(
+            "retains_aggregate_summary: {} -> {}",
+            old.retains_aggregate_summary, new.retains_aggregate_summary
+        ));
+    }
+    for (id, old_c) in &old.contracts {
+        match new.contracts.get(id) {
+            None => diffs.push(format!("effect `{}` removed", id.0)),
+            Some(new_c) if new_c != old_c => diffs.push(format!("effect `{}` modified", id.0)),
+            _ => {}
+        }
+    }
+    for id in new.contracts.keys() {
+        if !old.contracts.contains_key(id) {
+            diffs.push(format!("effect `{}` added", id.0));
+        }
+    }
+    for (name, old_fn) in &old.pure_fns {
+        match new.pure_fns.get(name) {
+            None => diffs.push(format!("pure fn `{name}` removed")),
+            Some(new_fn) if new_fn != old_fn => diffs.push(format!("pure fn `{name}` modified")),
+            _ => {}
+        }
+    }
+    for name in new.pure_fns.keys() {
+        if !old.pure_fns.contains_key(name) {
+            diffs.push(format!("pure fn `{name}` added"));
+        }
+    }
+    if old.workflow.body != new.workflow.body || old.workflow.params != new.workflow.params {
+        diffs.push(format!("workflow `{}` modified", new.workflow.name));
+    }
+    if old.workflow.on_late_event != new.workflow.on_late_event {
+        diffs.push("handler `on_late_event` modified".to_string());
+    }
+    if old.workflow.on_unknown_recovery != new.workflow.on_unknown_recovery {
+        diffs.push("handler `on_unknown_recovery` modified".to_string());
+    }
+    if old.frozen_vow != new.frozen_vow {
+        diffs.push(format!(
+            "frozen_vow rules: {} safety / {} commitment -> {} safety / {} commitment",
+            old.frozen_vow.safety_templates.len(),
+            old.frozen_vow.future_commitments.len(),
+            new.frozen_vow.safety_templates.len(),
+            new.frozen_vow.future_commitments.len()
+        ));
+    }
+    diffs
+}
+
+/// Verify final compiled IR satisfies postconditions of the final set-style operations (closes C-P1-01!).
+fn verify_postconditions(spec: &SourcePatchSpec, new_prog: &Program) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    let mut final_queries: Option<&[String]> = None;
+    let mut final_evidence: Option<&[String]> = None;
+    let mut final_agg: Option<bool> = None;
+    let mut final_artifact: Option<&str> = None;
+    let mut final_fuel: Option<u64> = None;
+    for op in &spec.operations {
+        match op {
+            SourcePatchOp::SetRetainQueries { queries } => final_queries = Some(queries),
+            SourcePatchOp::SetRetainEvidence { keys } => final_evidence = Some(keys),
+            SourcePatchOp::SetRetainAggregate { retain } => final_agg = Some(*retain),
+            SourcePatchOp::SetArtifact { artifact_id } => final_artifact = Some(artifact_id),
+            SourcePatchOp::SetFuel { fuel } => final_fuel = Some(*fuel),
+            _ => {}
+        }
+    }
+    if let Some(expected) = final_queries {
+        let exp_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+        let act_set: BTreeSet<&str> = new_prog.retained_queries.iter().map(|e| e.0.as_str()).collect();
+        if exp_set != act_set {
+            errs.push(format!(
+                "POSTCONDITION_FAILED: retained_queries expected {exp_set:?}, got {act_set:?}"
+            ));
+        }
+    }
+    if let Some(expected) = final_evidence {
+        let exp_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+        let act_set: BTreeSet<&str> = new_prog
+            .retained_evidence_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if exp_set != act_set {
+            errs.push(format!(
+                "POSTCONDITION_FAILED: retained_evidence_keys expected {exp_set:?}, got {act_set:?}"
+            ));
+        }
+    }
+    if let Some(exp) = final_agg
+        && new_prog.retains_aggregate_summary != exp
+    {
+        errs.push(format!(
+            "POSTCONDITION_FAILED: retains_aggregate_summary expected {exp}, got {}",
+            new_prog.retains_aggregate_summary
+        ));
+    }
+    if let Some(exp) = final_artifact
+        && new_prog.artifact_id.0 != exp
+    {
+        errs.push(format!(
+            "POSTCONDITION_FAILED: artifact_id expected `{exp}`, got `{}`",
+            new_prog.artifact_id.0
+        ));
+    }
+    if let Some(exp) = final_fuel
+        && new_prog.fuel_limit != exp
+    {
+        errs.push(format!(
+            "POSTCONDITION_FAILED: fuel_limit expected {exp}, got {}",
+            new_prog.fuel_limit
+        ));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Apply an atomic lossless `.mn` CST source patch, format canonically, validate via full
+/// compilation + `Program::static_validate()` + operation postconditions, and return `(formatted_source, receipt)`.
 pub fn apply_source_patch(
     old_src: &str,
     spec: &SourcePatchSpec,
@@ -370,11 +649,8 @@ pub fn apply_source_patch(
     let old_src_blake3 = blake3::hash(old_src.as_bytes()).to_hex().to_string();
 
     let mut cur = old_src.to_string();
-    let mut diffs = Vec::with_capacity(spec.operations.len());
     for op in &spec.operations {
-        let (next, desc) = apply_single_op(&cur, op).map_err(|e| vec![e])?;
-        cur = next;
-        diffs.push(desc);
+        cur = apply_single_op(&cur, op).map_err(|e| vec![e])?;
     }
 
     let formatted = format_mneme(&cur).map_err(|diags| {
@@ -394,6 +670,9 @@ pub fn apply_source_patch(
         errs
     })?;
 
+    verify_postconditions(spec, &new_prog)?;
+    let semantic_diff = compute_ir_semantic_diff(&old_prog, &new_prog);
+
     let receipt = SourcePatchReceipt {
         schema_version: "mneme.source_patch.v1".to_string(),
         old_source_blake3: old_src_blake3,
@@ -401,7 +680,7 @@ pub fn apply_source_patch(
         old_ir_content_hash: old_ir_hash,
         new_ir_content_hash: new_prog.content_hash(),
         ops_applied: spec.operations.len(),
-        semantic_diff: diffs,
+        semantic_diff,
         validated: true,
     };
     Ok((formatted, receipt))

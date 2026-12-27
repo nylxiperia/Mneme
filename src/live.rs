@@ -1020,13 +1020,24 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
     }
 }
 
-/// Parse and verify a worker's read-only query response against `expected_item_key` (closes P1-07!).
-/// - Bare `Val::Bool(b)` is accepted directly.
-/// - `Val::Record` requires `committed: Bool`, and if `item_key` or `order_id` is present in the
-///   record, it MUST match `expected_item_key` verbatim (rejects spoofed/mismatched identities!).
-pub fn extract_query_fact(val: &Val, expected_item_key: &str) -> Result<bool, String> {
+/// Parsed worker read-only query response supporting both binary `{ committed: Bool }` and
+/// M7 multi-state `{ state: Str(...) }` responses (closes B-P1-01!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractedQueryFact {
+    Binary(bool),
+    State(String),
+}
+
+/// Parse and verify a worker's read-only query response against `expected_item_key` (closes P1-07 & B-P1-01!).
+/// - Bare `Val::Bool(b)` is accepted directly as `ExtractedQueryFact::Binary(b)`.
+/// - `Val::Record` validates that if `item_key` or `order_id` is present, it MUST match
+///   `expected_item_key` verbatim, and accepts either `state: Str(non-empty)` or `committed: Bool`.
+pub fn extract_query_fact_typed(
+    val: &Val,
+    expected_item_key: &str,
+) -> Result<ExtractedQueryFact, String> {
     if let Some(b) = val.as_bool() {
-        return Ok(b);
+        return Ok(ExtractedQueryFact::Binary(b));
     }
     if let Val::Record(map) = val {
         for field in ["item_key", "order_id"] {
@@ -1043,14 +1054,31 @@ pub fn extract_query_fact(val: &Val, expected_item_key: &str) -> Result<bool, St
                 }
             }
         }
-        return map
-            .get("committed")
-            .and_then(Val::as_bool)
-            .ok_or_else(|| format!("QUERY_MISSING_COMMITTED_BOOL: response {val:?}"));
+        if let Some(st) = map.get("state").and_then(Val::as_str)
+            && !st.is_empty()
+        {
+            return Ok(ExtractedQueryFact::State(st.to_string()));
+        }
+        if let Some(b) = map.get("committed").and_then(Val::as_bool) {
+            return Ok(ExtractedQueryFact::Binary(b));
+        }
+        return Err(format!(
+            "QUERY_MISSING_FACT: response must contain `committed: Bool` or non-empty `state: Str`, got {val:?}"
+        ));
     }
     Err(format!(
-        "QUERY_NON_BOOLEAN_RESPONSE: expected Bool or Record{{committed: Bool}}, got {val:?}"
+        "QUERY_NON_BOOLEAN_RESPONSE: expected Bool or Record{{committed|state}}, got {val:?}"
     ))
+}
+
+/// Binary-only compatibility wrapper for `extract_query_fact_typed`.
+pub fn extract_query_fact(val: &Val, expected_item_key: &str) -> Result<bool, String> {
+    match extract_query_fact_typed(val, expected_item_key)? {
+        ExtractedQueryFact::Binary(b) => Ok(b),
+        ExtractedQueryFact::State(st) => Err(format!(
+            "QUERY_EXPECTED_BOOLEAN_GOT_STATE: received multi-state `{st}` for binary reconciliation"
+        )),
+    }
 }
 
 /// Execute a Mneme program live against SQLite WAL `Ledger`, `BlobStore`, and a real subprocess worker.
@@ -1179,7 +1207,9 @@ pub struct ExecutedPreFetch {
     pub query_effect: String,
     pub target_effect: String,
     pub item_key: String,
-    pub committed: bool,
+    pub committed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub journal_seq: u64,
 }
 
@@ -1430,9 +1460,9 @@ pub fn execute_live_migration(
                             q_eff.0, step.item_key
                         )
                     })?;
-                let committed = match reply {
+                let fact = match reply {
                     WorkerMessage::Completed { output, .. } => {
-                        extract_query_fact(&output, &step.item_key).map_err(|msg| {
+                        extract_query_fact_typed(&output, &step.item_key).map_err(|msg| {
                             format!(
                                 "pre-fetch query `{}` for `{}` failed validation: {msg}",
                                 q_eff.0, step.item_key
@@ -1458,6 +1488,24 @@ pub fn execute_live_migration(
                         ));
                     }
                 };
+                let (fact_payload, committed_opt, state_opt) = match fact {
+                    ExtractedQueryFact::Binary(b) => (
+                        Val::record([
+                            ("item_key", Val::Str(step.item_key.clone())),
+                            ("committed", Val::Bool(b)),
+                        ]),
+                        Some(b),
+                        None,
+                    ),
+                    ExtractedQueryFact::State(st) => (
+                        Val::record([
+                            ("item_key", Val::Str(step.item_key.clone())),
+                            ("state", Val::Str(st.clone())),
+                        ]),
+                        None,
+                        Some(st),
+                    ),
+                };
                 let seq = ledger
                     .record_public_fact(
                         instance_id,
@@ -1465,10 +1513,7 @@ pub fn execute_live_migration(
                         Some(&target_op),
                         Some(t_eff),
                         PublicFactKind::PreFetchedEvidence,
-                        &Val::record([
-                            ("item_key", Val::Str(step.item_key.clone())),
-                            ("committed", Val::Bool(committed)),
-                        ]),
+                        &fact_payload,
                         now_ms.saturating_add(idx as u64 + 1).min(MAX_SIM_CLOCK_MS),
                     )
                     .map_err(|e| {
@@ -1481,7 +1526,8 @@ pub fn execute_live_migration(
                     query_effect: q_eff.0.clone(),
                     target_effect: t_eff.0.clone(),
                     item_key: step.item_key.clone(),
-                    committed,
+                    committed: committed_opt,
+                    state: state_opt,
                     journal_seq: seq,
                 });
             }

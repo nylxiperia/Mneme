@@ -223,7 +223,12 @@ fn grammar_contract() -> Value {
             "workflow <ident>(<params>) { <core_stmts> }",
             "on_late_event(<ev>, <op_ref>) { <core_stmts> }",
             "on_unknown_recovery(<ev>, <op_ref>) { <core_stmts> }",
-            "frozen_vow \"<id>\" { safety <template>; commitment <commitment>; }"
+            "frozen_vow \"<id>\" { safety <template>; commitment <cancel_any|state_machine|coupled_invariant>(...); }"
+        ],
+        "frozen_vow_commitments": [
+            "commitment cancel_any(\"<effect>\", \"<compensate>\", [\"<key>\", ...]);",
+            "commitment state_machine(\"<effect>\", [\"<state1>\", \"<state2>\", ...], [\"<key>\", ...]);",
+            "commitment coupled_invariant(\"<lhs_effect>\", \"<lhs_state>\", \"<rhs_effect>\", \"<rhs_state>\", [\"<key>\", ...]);"
         ],
         "core_statements": [
             "let <ident|_> = <pure_expr>;",

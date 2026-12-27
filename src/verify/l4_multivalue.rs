@@ -9,7 +9,7 @@
 //! - Optional `oxidd` BCDD bit-blasted symbolic solver (`#[cfg(feature = "symbolic-l4")]`) for
 //!   large multi-valued state spaces exceeding explicit enumeration budgets.
 
-use crate::ir::{EffectId, FrozenVow, FutureCommitment, Program, Val};
+use crate::ir::{EffectId, EffectKind, FrozenVow, FutureCommitment, Program, Val};
 use crate::ledger::{JournalEvent, JournalEventType, SnapshotBundle};
 use crate::verify::hitting_set::solve_edges_bnb;
 use crate::verify::types::PreFetchQuery;
@@ -173,6 +173,8 @@ fn validate_model(
     vars: &[StateVarSpec],
     constraints: &[DomainConstraint],
     events: &[MultiValuedFutureEvent],
+    retained_obs_vars: &[usize],
+    old_queryable_vars: &[usize],
 ) -> Result<(), String> {
     if vars.is_empty() {
         return Err("L4_MV_EMPTY_VARS: no state variables specified".to_string());
@@ -183,6 +185,31 @@ fn validate_model(
                 "L4_MV_INVALID_DOMAIN: var #{i} `{}` domain size {} must be in 2..=16",
                 v.label(),
                 v.states.len()
+            ));
+        }
+        let mut uniq = BTreeSet::new();
+        for s in &v.states {
+            if s.is_empty() || !uniq.insert(s.as_str()) {
+                return Err(format!(
+                    "L4_MV_DUPLICATE_OR_EMPTY_STATE: var #{i} `{}` has duplicate or empty state `{s}`",
+                    v.label()
+                ));
+            }
+        }
+    }
+    for &vi in retained_obs_vars {
+        if vi >= vars.len() {
+            return Err(format!(
+                "L4_MV_INVALID_OBS_VAR: retained_obs_vars index {vi} out of bounds (vars={})",
+                vars.len()
+            ));
+        }
+    }
+    for &vi in old_queryable_vars {
+        if vi >= vars.len() {
+            return Err(format!(
+                "L4_MV_INVALID_QUERY_VAR: old_queryable_vars index {vi} out of bounds (vars={})",
+                vars.len()
             ));
         }
     }
@@ -575,7 +602,13 @@ pub fn check_l4_multivalued(
     old_queryable_vars: &[usize],
     max_worlds: usize,
 ) -> MultiValuedL4Outcome {
-    if let Err(reason) = validate_model(vars, constraints, events) {
+    if let Err(reason) = validate_model(
+        vars,
+        constraints,
+        events,
+        retained_obs_vars,
+        old_queryable_vars,
+    ) {
         return MultiValuedL4Outcome::Inconsistent { reason };
     }
     let domains = match tighten_domains(vars, constraints) {
@@ -621,15 +654,16 @@ pub fn check_l4_multivalued(
         };
     };
 
-    // Check if adding ALL old_queryable_vars eliminates every collision
+    // Check if adding ALL old_queryable_vars eliminates every collision;
+    // if a residual collision remains, return THAT residual witness (closes B-P2-02!).
     let mut full_obs: Vec<usize> = retained_obs_vars.to_vec();
     full_obs.extend(old_queryable_vars.iter().copied());
     full_obs.sort_unstable();
     full_obs.dedup();
 
-    if find_mv_collision(&worlds, vars, events, &full_obs).is_some() {
+    if let Some(residual_witness) = find_mv_collision(&worlds, vars, events, &full_obs) {
         return MultiValuedL4Outcome::CollisionUnresolvable {
-            witness: base_witness,
+            witness: residual_witness,
         };
     }
 
@@ -1153,6 +1187,31 @@ fn check_l4_multivalued_symbolic(
                     };
                     let w1 = decode_cube(&c1);
                     let w2 = decode_cube(&c2);
+                    // Compute exact #SAT class world count and exact distinct actions within `obs_fix` (closes B-P2-01!).
+                    let Ok(class_bdd) = world_bdd.and(&obs_fix) else {
+                        return MultiValuedL4Outcome::BudgetExceeded {
+                            reason: "L4_MV_BDD_OOM".to_string(),
+                        };
+                    };
+                    let mut sat_cache = oxidd::util::SatCountCache::<
+                        oxidd::util::num::Natural,
+                        std::collections::hash_map::RandomState,
+                    >::default();
+                    let class_count_nat = class_bdd.sat_count(total_bits as u32, &mut sat_cache);
+                    let class_count = u64::try_from(&class_count_nat)
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(usize::MAX);
+                    let mut class_actions = 0usize;
+                    for (_, wa_bdd, _) in &projs {
+                        if let Ok(in_class) = wa_bdd.and(&obs_fix)
+                            && in_class.satisfiable()
+                        {
+                            class_actions += 1;
+                        }
+                    }
+                    let add_bits = ceil_log2(class_actions.max(2));
+                    let total_act_bits = ceil_log2(projs.len().max(2));
                     // If old release can still query variables to resolve collisions, return BudgetExceeded -> PIN
                     // (or if no old queryable vars exist, collision is provably unresolvable -> REJECT!)
                     if old_queryable_vars.is_empty() {
@@ -1163,9 +1222,9 @@ fn check_l4_multivalued_symbolic(
                                 world_2: world_to_named_map(&w2, vars),
                                 required_action_w1: projs[i].0.to_string(),
                                 required_action_w2: projs[j].0.to_string(),
-                                indistinguishable_world_count: 2,
-                                additional_bits_required: 1,
-                                total_bits_required: ceil_log2(projs.len()),
+                                indistinguishable_world_count: class_count,
+                                additional_bits_required: add_bits,
+                                total_bits_required: total_act_bits,
                             },
                         };
                     }
@@ -1177,20 +1236,46 @@ fn check_l4_multivalued_symbolic(
         }
     }
 
+    let mut sat_cache = oxidd::util::SatCountCache::<
+        oxidd::util::num::Natural,
+        std::collections::hash_map::RandomState,
+    >::default();
+    let total_worlds_nat = world_bdd.sat_count(total_bits as u32, &mut sat_cache);
+    let total_worlds = u64::try_from(&total_worlds_nat)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(usize::MAX);
+
     MultiValuedL4Outcome::SufficientExact {
-        worlds_checked: 0,
+        worlds_checked: total_worlds,
         engine: "multivalued-oxidd-bcdd",
     }
 }
 
-/// Extract persisted multi-state facts (`PreFetchedEvidence` carrying `"state": Str(...)` or
-/// `"committed": Bool(...)` for binary domains, plus `ReceiptCommitted` mapped to terminal state)
-/// from journal events.
+/// Shared strict query capability check matching binary `l4_bitmask.rs` (closes B-P0-02!):
+/// requires (1) query retained in `prog.retained_queries`, (2) query declared `ReadOnly`,
+/// and (3) `target_eff`'s contract explicitly binds `reconcile == Some(query_eff)`.
+fn has_bound_query(prog: &Program, target_eff: &EffectId, query_eff: &EffectId) -> bool {
+    prog.retained_queries.contains(query_eff)
+        && prog
+            .contracts
+            .get(query_eff)
+            .is_some_and(|c| c.kind == EffectKind::ReadOnly)
+        && prog
+            .contracts
+            .get(target_eff)
+            .and_then(|c| c.reconcile.as_ref())
+            == Some(query_eff)
+}
+
+/// Extract persisted multi-state facts honoring `ReceiptConflict` invalidation identically to
+/// binary `persisted_epistemic_facts_with_total_from_events` (closes B-P1-02!).
 fn persisted_multistate_facts(
     events: &[JournalEvent],
     vars: &[StateVarSpec],
 ) -> BTreeMap<usize, usize> {
     let mut facts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut conflicted: BTreeSet<usize> = BTreeSet::new();
     for ev in events {
         match ev.event_type {
             JournalEventType::PreFetchedEvidence => {
@@ -1218,13 +1303,26 @@ fn persisted_multistate_facts(
                     if let Some(st_name) = ev.payload.get_field("state").and_then(Val::as_str)
                         && let Some(si) = v.state_index(st_name)
                     {
+                        conflicted.remove(&vi);
                         facts.insert(vi, si);
                     } else if v.states.len() == 2
                         && let Some(committed) =
                             ev.payload.get_field("committed").and_then(Val::as_bool)
                     {
+                        conflicted.remove(&vi);
                         facts.insert(vi, usize::from(committed));
                     }
+                }
+            }
+            JournalEventType::ReceiptConflict => {
+                if let Some(op) = &ev.operation_id
+                    && let Some((vi, _)) = vars
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.effect.0 == op.namespace && v.item_key == op.business_key)
+                {
+                    conflicted.insert(vi);
+                    facts.remove(&vi);
                 }
             }
             JournalEventType::ReceiptCommitted => {
@@ -1234,6 +1332,9 @@ fn persisted_multistate_facts(
                         .enumerate()
                         .find(|(_, v)| v.effect.0 == op.namespace && v.item_key == op.business_key)
                 {
+                    if conflicted.contains(&vi) {
+                        continue;
+                    }
                     if let Some(st_name) = ev.payload.get_field("state").and_then(Val::as_str)
                         && let Some(si) = v.state_index(st_name)
                     {
@@ -1261,41 +1362,53 @@ pub fn verify_multivalued_from_vow(
     let mut keys_by_eff: BTreeMap<EffectId, BTreeSet<String>> = BTreeMap::new();
 
     for c in &effective_vow.future_commitments {
-        match c {
-            FutureCommitment::MultiStateLifecycle {
-                effect,
-                states,
-                item_keys,
-            } => {
+        if let FutureCommitment::MultiStateLifecycle {
+            effect,
+            states,
+            item_keys,
+        } = c
+        {
+            if let Some(existing) = domains_by_eff.get(effect) {
+                if existing != states {
+                    return Some(MultiValuedL4Outcome::Inconsistent {
+                        reason: format!(
+                            "L4_MV_CONFLICTING_DOMAINS: `{}` has conflicting state domains {existing:?} vs {states:?}",
+                            effect.0
+                        ),
+                    });
+                }
+            } else {
                 domains_by_eff.insert(effect.clone(), states.clone());
-                keys_by_eff
-                    .entry(effect.clone())
-                    .or_default()
-                    .extend(item_keys.iter().cloned());
             }
-            FutureCommitment::CrossEffectCoupled {
-                lhs_effect,
-                lhs_state,
-                rhs_effect,
-                rhs_state,
-                item_keys,
-            } => {
-                domains_by_eff
-                    .entry(lhs_effect.clone())
-                    .or_insert_with(|| vec!["NotApplied".to_string(), lhs_state.clone()]);
-                domains_by_eff
-                    .entry(rhs_effect.clone())
-                    .or_insert_with(|| vec!["NotApplied".to_string(), rhs_state.clone()]);
-                keys_by_eff
-                    .entry(lhs_effect.clone())
-                    .or_default()
-                    .extend(item_keys.iter().cloned());
-                keys_by_eff
-                    .entry(rhs_effect.clone())
-                    .or_default()
-                    .extend(item_keys.iter().cloned());
-            }
-            _ => {}
+            keys_by_eff
+                .entry(effect.clone())
+                .or_default()
+                .extend(item_keys.iter().cloned());
+        }
+    }
+    for c in &effective_vow.future_commitments {
+        if let FutureCommitment::CrossEffectCoupled {
+            lhs_effect,
+            lhs_state,
+            rhs_effect,
+            rhs_state,
+            item_keys,
+        } = c
+        {
+            domains_by_eff
+                .entry(lhs_effect.clone())
+                .or_insert_with(|| vec!["NotApplied".to_string(), lhs_state.clone()]);
+            domains_by_eff
+                .entry(rhs_effect.clone())
+                .or_insert_with(|| vec!["NotApplied".to_string(), rhs_state.clone()]);
+            keys_by_eff
+                .entry(lhs_effect.clone())
+                .or_default()
+                .extend(item_keys.iter().cloned());
+            keys_by_eff
+                .entry(rhs_effect.clone())
+                .or_default()
+                .extend(item_keys.iter().cloned());
         }
     }
 
@@ -1325,13 +1438,20 @@ pub fn verify_multivalued_from_vow(
         }
     }
 
+    // B-P0-01 FIXED: ONLY facts whose `item_key` is in `new_prog.retained_evidence_keys` may
+    // constrain the candidate world set `W`! Persisted facts dropped by `new_prog` MUST NEVER
+    // shrink `W` or let `new_prog` pass on information it refuses to read!
     let mut constraints: Vec<DomainConstraint> = Vec::new();
     let persisted = persisted_multistate_facts(&bundle.events, &vars);
+    let mut retained_persisted_vars = BTreeSet::new();
     for (&vi, &si) in &persisted {
-        constraints.push(DomainConstraint::FixedState {
-            var_idx: vi,
-            state_idx: si,
-        });
+        if new_prog.retained_evidence_keys.contains(&vars[vi].item_key) {
+            constraints.push(DomainConstraint::FixedState {
+                var_idx: vi,
+                state_idx: si,
+            });
+            retained_persisted_vars.insert(vi);
+        }
     }
 
     let mut events: Vec<MultiValuedFutureEvent> = Vec::new();
@@ -1344,9 +1464,10 @@ pub fn verify_multivalued_from_vow(
             } => {
                 for k in item_keys {
                     if let Some(&vi) = var_index.get(&(effect.clone(), k.clone())) {
+                        // Preserve exact case-sensitive state names in actions (closes B-P1-03!).
                         let actions: Vec<String> = states
                             .iter()
-                            .map(|st| format!("HANDLE_{}({k})", st.to_ascii_uppercase()))
+                            .map(|st| format!("HANDLE[{st}]({k})"))
                             .collect();
                         events.push(MultiValuedFutureEvent::PerVarAction {
                             event_name: format!("reconcile_lifecycle({}:{k})", effect.0),
@@ -1400,16 +1521,16 @@ pub fn verify_multivalued_from_vow(
     let mut retained_obs = Vec::new();
     let mut old_queryable = Vec::new();
     for (vi, v) in vars.iter().enumerate() {
+        // B-P0-02 FIXED: Require full 3-part bound query verification per release!
         let new_has_query = v
             .query_effect
             .as_ref()
-            .is_some_and(|q| new_prog.retained_queries.contains(q));
-        let new_retains_fact = persisted.contains_key(&vi)
-            && new_prog.retained_evidence_keys.contains(&v.item_key);
+            .is_some_and(|q| has_bound_query(new_prog, &v.effect, q));
+        let new_retains_fact = retained_persisted_vars.contains(&vi);
         let old_has_query = v
             .query_effect
             .as_ref()
-            .is_some_and(|q| old_prog.retained_queries.contains(q));
+            .is_some_and(|q| has_bound_query(old_prog, &v.effect, q));
         let new_accepts_prefetch = new_prog.retained_evidence_keys.contains(&v.item_key);
         if new_has_query || new_retains_fact {
             retained_obs.push(vi);

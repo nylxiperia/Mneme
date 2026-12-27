@@ -483,6 +483,7 @@ pub fn verify_takeover(
     if !effective_vow.future_commitments.is_empty() {
         let mut combined_plan: Vec<PreFetchQuery> = Vec::new();
         let mut combined_minimal = true;
+        let mut subplans_count = 0usize;
 
         // 4A. Binary L4 commitments (`CancelAnyItem`, `CancelSpecificItems`, `AggregateOnly`)
         let has_binary_commitments = effective_vow.future_commitments.iter().any(|c| {
@@ -561,6 +562,7 @@ pub fn verify_takeover(
                                 );
                                 combined_plan.extend(plan);
                                 combined_minimal &= is_minimal;
+                                subplans_count += 1;
                                 trust.proved.push(desc.clone());
                                 layers.push(LayerVerdict {
                                     layer: "L4_EpistemicConservation".to_string(),
@@ -650,6 +652,7 @@ pub fn verify_takeover(
                     );
                     combined_plan.extend(plan);
                     combined_minimal &= is_minimal;
+                    subplans_count += 1;
                     trust.proved.push(desc.clone());
                     layers.push(LayerVerdict {
                         layer: "L4_MultiValuedEpistemic".to_string(),
@@ -705,7 +708,9 @@ pub fn verify_takeover(
         if !combined_plan.is_empty() {
             combined_plan.sort();
             combined_plan.dedup();
-            synthesized_plan = Some((combined_plan, combined_minimal));
+            // B-P1-04 FIXED: Union of separately-minimal subplans is NOT provably globally minimal!
+            let globally_minimal = combined_minimal && subplans_count == 1;
+            synthesized_plan = Some((combined_plan, globally_minimal));
         }
     }
 

@@ -78,6 +78,43 @@ impl Program {
                 )),
             }
         }
+        // Validate M7 MultiStateLifecycle domain uniqueness, size bounds (2..=16), and same-effect consistency (closes B-P1-03!).
+        let mut seen_mv_domains: BTreeMap<&str, &[String]> = BTreeMap::new();
+        for comm in &self.frozen_vow.future_commitments {
+            if let crate::ir::FutureCommitment::MultiStateLifecycle { effect, states, .. } = comm {
+                if states.len() < 2 || states.len() > 16 {
+                    errors.push(format!(
+                        "MultiStateLifecycle for `{}` must declare 2..=16 states (got {})",
+                        effect.0,
+                        states.len()
+                    ));
+                }
+                let mut uniq = BTreeSet::new();
+                for s in states {
+                    if s.is_empty() {
+                        errors.push(format!(
+                            "MultiStateLifecycle for `{}` contains an empty state name",
+                            effect.0
+                        ));
+                    } else if !uniq.insert(s.as_str()) {
+                        errors.push(format!(
+                            "MultiStateLifecycle for `{}` contains duplicate state `{s}`",
+                            effect.0
+                        ));
+                    }
+                }
+                if let Some(prev) = seen_mv_domains.get(effect.0.as_str()) {
+                    if *prev != states.as_slice() {
+                        errors.push(format!(
+                            "Conflicting MultiStateLifecycle domains declared for `{}`: {prev:?} vs {states:?}",
+                            effect.0
+                        ));
+                    }
+                } else {
+                    seen_mv_domains.insert(effect.0.as_str(), states.as_slice());
+                }
+            }
+        }
         let mut wf_scope = BTreeSet::new();
         for p in &self.workflow.params {
             if !wf_scope.insert(p.clone()) {

@@ -21,7 +21,7 @@
 
 ## Architecture (M1–M8)
 
-- **Surface Syntax (`.mn`), Lossless CST & Source-Level Patcher** (`src/syntax/`): `rowan`-backed lexer, recursive-descent + Pratt parser, AST lowering, canonical idempotent formatter (`mneme check`, `mneme fmt`, `mneme emit-ir`), and comment-preserving CST source surgery (`src/syntax/patch.rs`, `mneme patch *.mn -> *.mn`).
+- **Surface Syntax (`.mn`), Lossless CST & Source-Level Patcher** (`src/syntax/`): `rowan`-backed lexer, recursive-descent + Pratt parser, AST lowering, canonical idempotent formatter (`mneme check`, `mneme fmt`, `mneme emit-ir`), and structural CST source surgery preserving untouched declarations and top-level comments (`src/syntax/patch.rs`, `mneme patch *.mn -> *.mn`).
 - **Typed ANF Core IR & Fuel-Bounded Deterministic Interpreter** (`src/ir/`, `src/machine/`): Pure value semantics, dedicated 3-way external `Outcome<T, E>` (forbidding `?` or wildcards from swallowing `Unknown`), flow-sensitive static validation (`src/ir/validate.rs`), reachability analysis (`src/ir/reachability.rs`), and unified causal replay (`src/machine/replay.rs`).
 - **SQLite WAL Durable Ledger & Ticket-Authorized Fencing CAS** (`src/ledger/`): Append-only journal, atomic obligation state machine, outbox & group commit (`apply_batch_with_savepoints`), approvals/streams, and strict zero-mutation read-only snapshot capture (`open_existing_read_only`).
 - **L0–L4 Cross-Version Takeover Verifier & Multi-Valued Symbolic Engine** (`src/verify/`, `src/symbolic_l4.rs`, `src/sim.rs`):
@@ -51,7 +51,7 @@ Default features enable the full CLI, LSP, symbolic L4 engine, process-isolated 
 | `lsp` | via `cli` | `lsp-server` stdio LSP server (`src/lsp/`) |
 | `demos` | via `cli` | Built-in scenarios, WAL benchmarks, and empirical eval harness (`scenarios`, `bench`, `eval_harness`) |
 
-Disabling all default features (`--no-default-features`) builds the minimal core library (`.mn` syntax, IR, deterministic interpreter, SQLite WAL ledger, `BlobStore`, L0–L3 + Bitmask L4 verifier, `fanout`, and `schema`) with 60% fewer crates.
+Disabling all default features (`--no-default-features`) builds the minimal core library (`.mn` syntax/patch, IR, deterministic interpreter, SQLite WAL ledger, `BlobStore`, L0–L3 + Bitmask & Exact Multi-Valued L4 verifier, `fanout`, `mcp`, and `schema`) with 60% fewer crates.
 
 ## Testing Matrix
 

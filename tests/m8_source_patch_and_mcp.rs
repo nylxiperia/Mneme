@@ -318,3 +318,144 @@ fn m8_cli_source_patch_mn_to_mn_and_mcp_subprocess() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m8_audit_duplicate_retains_snippet_validation_and_real_ir_diff() {
+    // C-P1-01: Duplicate retain_queries & retain_evidence declarations must ALL be cleaned and verified!
+    let dup_src = BASE_MN.replace(
+        "retain_queries [\"billing.query\"];",
+        "retain_queries [\"billing.query\"];\nretain_queries [\"billing.query\"];\nretain_evidence [\"ord-1\"];\nretain_evidence [\"ord-2\"];",
+    );
+    let (patched, receipt) = apply_source_patch(
+        &dup_src,
+        &SourcePatchSpec {
+            operations: vec![
+                SourcePatchOp::SetRetainQueries { queries: vec![] },
+                SourcePatchOp::SetRetainEvidence {
+                    keys: vec!["ord-1".to_string()],
+                },
+            ],
+        },
+    )
+    .expect("patch duplicate retains");
+    let prog = compile_mneme(&patched).expect("compile patched");
+    assert!(prog.retained_queries.is_empty());
+    assert_eq!(prog.retained_evidence_keys.len(), 1);
+    assert!(prog.retained_evidence_keys.contains("ord-1"));
+    assert!(
+        receipt
+            .semantic_diff
+            .iter()
+            .any(|d| d.contains("retained_queries")),
+        "expected IR diff for retained_queries, got {:?}",
+        receipt.semantic_diff
+    );
+    assert!(
+        receipt
+            .semantic_diff
+            .iter()
+            .any(|d| d.contains("retained_evidence_keys")),
+        "expected IR diff for retained_evidence_keys, got {:?}",
+        receipt.semantic_diff
+    );
+
+    // C-P1-02: No-op patch yields empty semantic_diff
+    let (_, noop_receipt) = apply_source_patch(
+        BASE_MN,
+        &SourcePatchSpec {
+            operations: vec![SourcePatchOp::SetFuel { fuel: 10000 }],
+        },
+    )
+    .expect("noop patch");
+    assert!(
+        noop_receipt.semantic_diff.is_empty(),
+        "no-op patch should have empty IR semantic_diff, got {:?}",
+        noop_receipt.semantic_diff
+    );
+
+    // C-P1-02: Mismatched pure fn identity is rejected
+    let mismatch_err = apply_source_patch(
+        BASE_MN,
+        &SourcePatchSpec {
+            operations: vec![SourcePatchOp::ReplacePureFn {
+                name: "make_key".to_string(),
+                fn_source: "pure fn other_name(x) { x }".to_string(),
+            }],
+        },
+    )
+    .expect_err("mismatched pure fn name must fail");
+    assert!(
+        mismatch_err
+            .iter()
+            .any(|e| e.contains("PATCH_IDENTITY_MISMATCH")),
+        "expected PATCH_IDENTITY_MISMATCH, got {mismatch_err:?}"
+    );
+
+    // C-P1-02: Multi-item snippet injection is rejected
+    let inject_err = apply_source_patch(
+        BASE_MN,
+        &SourcePatchSpec {
+            operations: vec![SourcePatchOp::ReplacePureFn {
+                name: "make_key".to_string(),
+                fn_source: "pure fn make_key(x) { x }\nfuel 999999;".to_string(),
+            }],
+        },
+    )
+    .expect_err("multi-item snippet injection must fail");
+    assert!(
+        inject_err
+            .iter()
+            .any(|e| e.contains("PATCH_SNIPPET_INVALID")),
+        "expected PATCH_SNIPPET_INVALID, got {inject_err:?}"
+    );
+}
+
+#[test]
+fn m8_audit_mcp_jsonrpc_batch_header_validation_and_invalid_params() {
+    let inputs = [
+        // C-P1-03: JSON-RPC 2.0 batch array
+        json!([
+            { "jsonrpc": "2.0", "id": 10, "method": "ping" },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 11, "method": "ping" }
+        ]),
+        // C-P2-02: null id must be rejected with -32600
+        json!({ "jsonrpc": "2.0", "id": null, "method": "ping" }),
+        // C-P2-02: wrong jsonrpc version must be rejected with -32600
+        json!({ "jsonrpc": "1.0", "id": 12, "method": "ping" }),
+        // C-P2-03: unknown tool returns JSON-RPC -32602 (not isError: true)
+        json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": { "name": "no_such_tool", "arguments": {} } }),
+        // C-P2-03: wrong argument type (`inline: "yes"` instead of bool) returns JSON-RPC -32602
+        json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "mneme_simulate", "arguments": { "program": BASE_MN, "inline": "yes", "instance": "i", "args": [] } } }),
+    ];
+
+    let mut wire = String::new();
+    for msg in &inputs {
+        wire.push_str(&serde_json::to_string(msg).expect("ser"));
+        wire.push('\n');
+    }
+    let mut out_bytes = Vec::new();
+    serve_mcp_io(Cursor::new(wire.as_bytes()), &mut out_bytes).expect("serve_mcp_io");
+    let out_str = String::from_utf8(out_bytes).expect("utf8");
+    let lines: Vec<Value> = out_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse resp"))
+        .collect();
+    assert_eq!(lines.len(), 5, "expected 5 wire responses, got:\n{out_str}");
+
+    // Batch response is a 2-element array (notification omitted)
+    let batch = lines[0].as_array().expect("batch response array");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["id"], 10);
+    assert_eq!(batch[1]["id"], 11);
+
+    // null id -> -32600
+    assert_eq!(lines[1]["error"]["code"], -32600);
+    // wrong jsonrpc -> -32600
+    assert_eq!(lines[2]["error"]["code"], -32600);
+    // unknown tool -> -32602
+    assert_eq!(lines[3]["error"]["code"], -32602);
+    // wrong param type -> -32602
+    assert_eq!(lines[4]["error"]["code"], -32602);
+}

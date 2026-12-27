@@ -603,8 +603,23 @@ impl<'a> LowerCtx<'a> {
                         .get(1)
                         .map(|l| self.lower_string_list(l))
                         .unwrap_or_default();
-                    if states.len() < 2 {
-                        self.err_node(&rule, "state_machine requires at least 2 distinct states");
+                    let mut uniq_states = BTreeSet::new();
+                    let mut has_dup_or_empty = false;
+                    for s in &states {
+                        if s.is_empty() || !uniq_states.insert(s.as_str()) {
+                            has_dup_or_empty = true;
+                        }
+                    }
+                    if has_dup_or_empty {
+                        self.err_node(
+                            &rule,
+                            "state_machine state names must be non-empty and unique",
+                        );
+                    } else if states.len() < 2 || states.len() > 16 {
+                        self.err_node(
+                            &rule,
+                            "state_machine requires between 2 and 16 distinct states",
+                        );
                     } else {
                         future_commitments.push(FutureCommitment::MultiStateLifecycle {
                             effect: EffectId(strs[0].clone()),
