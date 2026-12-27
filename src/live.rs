@@ -1,22 +1,26 @@
 //! M6 Live Worker Execution Engine (`mneme run`) & Automated L4 Pre-Fetch Migration Executor (`mneme migrate`).
 //!
-//! Closes the end-to-end production loop:
-//! - `LiveWorkerHandler`: implements `InteractionHandler` against real `Ledger` + `BlobStore` + `StdioWorkerClient`,
-//!   replaying already-recorded causal history before dispatching live external writes & read-only queries.
+//! Closes the end-to-end production loop with unified causal replay:
+//! - `LiveWorkerHandler`: implements `InteractionHandler` against real `Ledger` + `BlobStore` + `StdioWorkerClient`.
+//!   For workflow entrypoints, consumes recorded `Perform`, `RaceStart`, `RaceFinish`, and `ObligationOp`
+//!   steps in exact causal order before transitioning to live worker dispatch; dispatches spawned
+//!   compensation child outbox attempts (`obligation compensate(...)`) and resolves spilled `BlobRef`
+//!   payloads symmetrically across first run and cross-process resume.
 //! - `run_live_workflow`: creates or resumes a durable instance on SQLite WAL and runs workflows,
 //!   late-event handlers, or unknown-recovery handlers against real polyglot workers.
 //! - `execute_live_migration`: verifies a cross-version takeover, executes any L4-synthesized
-//!   `PreFetchQuery` plan against the old-release worker, persists canonical `PreFetchedEvidence`,
-//!   re-verifies to obtain an unforgeable `TakeoverTicket`, and atomically commits Fencing CAS.
+//!   `PreFetchQuery` plan against the old-release worker (verifying response item identity),
+//!   persists canonical `PreFetchedEvidence`, re-verifies for an unforgeable `TakeoverTicket`,
+//!   and atomically commits Fencing CAS.
 
-use crate::blob::BlobStore;
+use crate::blob::{BlobRef, BlobStore};
 use crate::ir::{
     AttemptId, CoreExpr, DedupGuarantee, EffectContract, EffectId, EffectKind, ObligationAction,
     OperationId, OutcomeVal, Program, SiteId, Val,
 };
 use crate::ledger::{
-    CasOutcome, JournalEventType, Ledger, LedgerError, LedgerObligationOp, ObligationState,
-    PublicFactKind,
+    CasOutcome, JournalEvent, JournalEventType, Ledger, LedgerError, LedgerObligationOp,
+    ObligationState, PublicFactKind,
 };
 use crate::machine::{InteractionHandler, Machine, MachineError, RaceResolution};
 use crate::sim::MAX_SIM_CLOCK_MS;
@@ -26,7 +30,7 @@ use crate::verify::{
 use crate::worker::{StdioWorkerClient, WorkerError, WorkerMessage};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Configuration for live workflow execution against a real subprocess worker.
 #[derive(Debug, Clone)]
@@ -75,14 +79,179 @@ pub struct LiveRunReport {
     pub unsettled_obligations: usize,
 }
 
+#[derive(Debug, Clone)]
+enum LiveRecordedStep {
+    Perform {
+        op_key: String,
+        op_id: OperationId,
+        effect_id: EffectId,
+        input_digest: Option<String>,
+        historical_outcome: Option<(JournalEventType, Val)>,
+    },
+    RaceStart {
+        site_id: String,
+        winner_is_left: bool,
+        loser_executed: bool,
+    },
+    RaceFinish {
+        site_id: String,
+        pending_loser_ops: Vec<OperationId>,
+    },
+    ObligationOp {
+        site_id: String,
+        op_key: String,
+        action_digest: String,
+        result: Val,
+    },
+}
+
+impl LiveRecordedStep {
+    fn describe(&self) -> String {
+        match self {
+            LiveRecordedStep::Perform { op_key, .. } => format!("perform:{op_key}"),
+            LiveRecordedStep::RaceStart { site_id, .. } => format!("race_start:{site_id}"),
+            LiveRecordedStep::RaceFinish { site_id, .. } => format!("race_finish:{site_id}"),
+            LiveRecordedStep::ObligationOp {
+                site_id, op_key, ..
+            } => format!("obl:{site_id}:{op_key}"),
+        }
+    }
+}
+
+fn build_live_replay_steps(events: &[JournalEvent]) -> Vec<LiveRecordedStep> {
+    let mut steps: Vec<LiveRecordedStep> = Vec::new();
+    let mut idx_by_op: BTreeMap<String, usize> = BTreeMap::new();
+    for ev in events {
+        match ev.event_type {
+            JournalEventType::OperationRequested => {
+                if let (Some(op), Some(eff)) = (&ev.operation_id, &ev.effect_id) {
+                    let key = op.canonical_key();
+                    if !idx_by_op.contains_key(&key) {
+                        idx_by_op.insert(key.clone(), steps.len());
+                        steps.push(LiveRecordedStep::Perform {
+                            op_key: key,
+                            op_id: op.clone(),
+                            effect_id: eff.clone(),
+                            input_digest: ev.input_digest.clone(),
+                            historical_outcome: None,
+                        });
+                    }
+                }
+            }
+            JournalEventType::ReadOnlyRecorded => {
+                if let (Some(op), Some(eff)) = (&ev.operation_id, &ev.effect_id) {
+                    let key = op.canonical_key();
+                    steps.push(LiveRecordedStep::Perform {
+                        op_key: key,
+                        op_id: op.clone(),
+                        effect_id: eff.clone(),
+                        input_digest: ev.input_digest.clone(),
+                        historical_outcome: Some((
+                            JournalEventType::ReadOnlyRecorded,
+                            ev.payload.clone(),
+                        )),
+                    });
+                }
+            }
+            JournalEventType::ReceiptCommitted
+            | JournalEventType::ReceiptFailed
+            | JournalEventType::ReceiptConflict
+            | JournalEventType::MarkedUnknown => {
+                if let Some(op) = &ev.operation_id {
+                    let key = op.canonical_key();
+                    if let Some(&idx) = idx_by_op.get(&key)
+                        && let LiveRecordedStep::Perform {
+                            historical_outcome, ..
+                        } = &mut steps[idx]
+                    {
+                        // Conflict/terminal receipts refine prior outcome accurately
+                        let should_update = historical_outcome.is_none()
+                            || matches!(
+                                ev.event_type,
+                                JournalEventType::ReceiptConflict
+                                    | JournalEventType::ReceiptCommitted
+                                    | JournalEventType::ReceiptFailed
+                            );
+                        if should_update {
+                            *historical_outcome = Some((ev.event_type.clone(), ev.payload.clone()));
+                        }
+                    }
+                }
+            }
+            JournalEventType::RaceStarted => {
+                if let (Some(site), Some(winner)) = (
+                    ev.payload.get_field("site_id").and_then(Val::as_str),
+                    ev.payload.get_field("winner_is_left").and_then(Val::as_bool),
+                ) {
+                    let loser_executed = ev
+                        .payload
+                        .get_field("loser_executed")
+                        .and_then(Val::as_bool)
+                        .unwrap_or(true);
+                    steps.push(LiveRecordedStep::RaceStart {
+                        site_id: site.to_string(),
+                        winner_is_left: winner,
+                        loser_executed,
+                    });
+                }
+            }
+            JournalEventType::RaceResolved => {
+                if let Some(site) = ev.payload.get_field("site_id").and_then(Val::as_str) {
+                    let mut pending = Vec::new();
+                    if let Some(Val::List(items)) = ev.payload.get_field("pending_loser_ops") {
+                        for it in items {
+                            if let (Some(i), Some(ns), Some(k)) = (
+                                it.get_field("instance_id").and_then(Val::as_str),
+                                it.get_field("namespace").and_then(Val::as_str),
+                                it.get_field("business_key").and_then(Val::as_str),
+                            ) {
+                                pending.push(OperationId::new(i, ns, k));
+                            }
+                        }
+                    }
+                    steps.push(LiveRecordedStep::RaceFinish {
+                        site_id: site.to_string(),
+                        pending_loser_ops: pending,
+                    });
+                }
+            }
+            JournalEventType::ObligationOpRecorded => {
+                if let (Some(op), Some(site), Some(res)) = (
+                    &ev.operation_id,
+                    ev.payload.get_field("site_id").and_then(Val::as_str),
+                    ev.payload.get_field("result"),
+                ) {
+                    let action_digest = ev
+                        .payload
+                        .get_field("action_digest")
+                        .and_then(Val::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    steps.push(LiveRecordedStep::ObligationOp {
+                        site_id: site.to_string(),
+                        op_key: op.canonical_key(),
+                        action_digest,
+                        result: res.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
 /// Real live `InteractionHandler` bridging `Machine` to SQLite WAL `Ledger`, `BlobStore`,
-/// and a real polyglot `StdioWorkerClient` subprocess.
+/// and a real polyglot `StdioWorkerClient` subprocess with unified causal history replay.
 pub struct LiveWorkerHandler<'a> {
     pub instance_id: String,
     pub epoch: u64,
     pub ledger: &'a mut Ledger,
     pub blobs: &'a mut BlobStore,
     pub worker: &'a mut StdioWorkerClient,
+    contracts: BTreeMap<EffectId, EffectContract>,
+    replay_steps: Vec<LiveRecordedStep>,
+    replay_cursor: usize,
     pub now_ms: u64,
     pub max_inline_bytes: usize,
     pub deadline_ms: u64,
@@ -95,20 +264,29 @@ pub struct LiveWorkerHandler<'a> {
 }
 
 impl<'a> LiveWorkerHandler<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         instance_id: impl Into<String>,
         epoch: u64,
+        contracts: BTreeMap<EffectId, EffectContract>,
+        existing_events_for_replay: Option<&[JournalEvent]>,
         ledger: &'a mut Ledger,
         blobs: &'a mut BlobStore,
         worker: &'a mut StdioWorkerClient,
         cfg: &LiveRunConfig,
     ) -> Self {
+        let replay_steps = existing_events_for_replay
+            .map(build_live_replay_steps)
+            .unwrap_or_default();
         Self {
             instance_id: instance_id.into(),
             epoch,
             ledger,
             blobs,
             worker,
+            contracts,
+            replay_steps,
+            replay_cursor: 0,
             now_ms: cfg.now_ms.min(MAX_SIM_CLOCK_MS),
             max_inline_bytes: cfg.max_inline_bytes,
             deadline_ms: cfg.deadline_ms,
@@ -131,6 +309,37 @@ impl<'a> LiveWorkerHandler<'a> {
             effect.0,
             self.readonly_seq
         ))
+    }
+
+    /// Resolve a spilled `application/json+mneme-val` BlobRef back into the original `Val` so
+    /// first run and cross-process replay always observe identical `Val` and `trace_hash` (closes P1-04!).
+    fn resolve_if_blob(&self, val: Val) -> Result<Val, MachineError> {
+        let Some(bref) = BlobRef::from_val(&val) else {
+            return Ok(val);
+        };
+        if bref.encoding != "application/json+mneme-val" {
+            return Ok(val);
+        }
+        let raw = self.blobs.get(&bref).map_err(|e| {
+            MachineError::HandlerError(format!(
+                "BLOB_RESOLVE_ERROR: failed to load spilled payload `{}` from BlobStore (pass `--blob-dir` matching original run): {e}",
+                bref.blake3
+            ))
+        })?;
+        if raw.len() as u64 != bref.len_bytes {
+            return Err(MachineError::HandlerError(format!(
+                "BLOB_RESOLVE_ERROR: spilled payload `{}` length mismatch (claimed {}, actual {})",
+                bref.blake3,
+                bref.len_bytes,
+                raw.len()
+            )));
+        }
+        serde_json::from_slice::<Val>(&raw).map_err(|e| {
+            MachineError::HandlerError(format!(
+                "BLOB_RESOLVE_ERROR: failed to decode spilled Val `{}`: {e}",
+                bref.blake3
+            ))
+        })
     }
 
     fn dispatch_outbox_attempt(
@@ -179,14 +388,17 @@ impl<'a> LiveWorkerHandler<'a> {
                     ))),
                 }
             }
-            Err(WorkerError::Ledger(e)) => Err(MachineError::HandlerError(format!(
-                "live worker ledger error: {e}"
-            ))),
+            // If persisting `Unknown` ITSELF failed, propagate fatal error loudly (closes P1-05!).
+            Err(WorkerError::Ledger(ref msg)) if msg.starts_with("failed to persist Unknown") => {
+                Err(MachineError::HandlerError(format!(
+                    "live worker failed to persist Unknown: {msg}"
+                )))
+            }
             Err(err) => {
-                // If `invoke_and_ingest` already claimed the attempt and converged the obligation
-                // to `Unknown` (e.g. timeout, crashed worker, or protocol fault after wire send),
-                // surface `Outcome::Unknown(op_ref)` so the workflow's mandatory `Unknown` branch
-                // executes deterministically! Otherwise (pre-claim error), fail loudly.
+                // For ANY post-claim error (timeout, stream-chunk ledger rejection, worker crash,
+                // protocol fault) where `invoke_and_ingest` already converged the obligation to
+                // `ObligationState::Unknown`, deterministically surface `Outcome::Unknown(op_ref)`
+                // so the workflow's mandatory `Unknown` branch runs identically on live & resume!
                 let is_unknown = self
                     .ledger
                     .list_obligations(&self.instance_id)?
@@ -203,6 +415,53 @@ impl<'a> LiveWorkerHandler<'a> {
                 }
             }
         }
+    }
+
+    /// Dispatch any unclaimed (`status == "DISPATCHED"`) outbox attempt for a spawned compensation
+    /// child obligation so `obligation compensate(...)` genuinely invokes the worker (closes P1-01!).
+    fn dispatch_pending_compensation_child(
+        &mut self,
+        child_op: &OperationId,
+        comp_contract: Option<&EffectContract>,
+        comp_input: Option<&Val>,
+    ) -> Result<(), MachineError> {
+        let child_key = child_op.canonical_key();
+        let pending_row = self
+            .ledger
+            .list_outbox(&self.instance_id)?
+            .into_iter()
+            .rev()
+            .find(|r| r.op_key == child_key && r.status == "DISPATCHED");
+        let Some(row) = pending_row else {
+            return Ok(());
+        };
+        let eff = EffectId(child_op.namespace.clone());
+        let contract = comp_contract
+            .cloned()
+            .or_else(|| self.contracts.get(&eff).cloned())
+            .unwrap_or(EffectContract {
+                id: eff,
+                version: 1,
+                kind: EffectKind::ExternalWrite,
+                delivery: crate::ir::DeliveryPolicy::NoAutoRetry,
+                dedup: DedupGuarantee::None,
+                reconcile: None,
+                compensate: None,
+                payload_mode: crate::ir::PayloadMode::InlineJson,
+            });
+        let wire_input = match comp_input {
+            Some(v) => v.clone(),
+            None => row.payload,
+        };
+        let dedup_key = row.dedup_key;
+        let _ = self.dispatch_outbox_attempt(
+            row.attempt_id,
+            &contract,
+            child_op,
+            &wire_input,
+            dedup_key,
+        )?;
+        Ok(())
     }
 }
 
@@ -222,11 +481,95 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
         let op_key = op_id.canonical_key();
         let attempted_digest = input.canonical_digest();
 
-        // 1. O(log N) indexed causal replay-first check against existing persisted journal
-        if let Some((et, payload, rec_ro_digest)) = self
+        // 1. Unified causal prefix replay when resuming an existing workflow history (closes P1-02/P1-03!)
+        if self.replay_cursor < self.replay_steps.len() {
+            let step = self.replay_steps[self.replay_cursor].clone();
+            let LiveRecordedStep::Perform {
+                op_key: expected_key,
+                op_id: expected_op_id,
+                effect_id: expected_eff,
+                input_digest: expected_digest,
+                historical_outcome,
+            } = step
+            else {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: step.describe(),
+                    attempted_op_key: format!("perform:{op_key}"),
+                });
+            };
+            if expected_key != op_key {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: expected_key,
+                    attempted_op_key: op_key,
+                });
+            }
+            if expected_eff != contract.id {
+                return Err(MachineError::HandlerError(format!(
+                    "effect mismatch on `{op_key}`: recorded `{}`, attempted `{}`",
+                    expected_eff.0, contract.id.0
+                )));
+            }
+            if let Some(rec_digest) = &expected_digest {
+                if rec_digest != &attempted_digest {
+                    return Err(MachineError::ReplayInputDivergence {
+                        op_key,
+                        recorded_digest: rec_digest.clone(),
+                        attempted_digest,
+                    });
+                }
+            } else if contract.kind == EffectKind::ReadOnly {
+                return Err(MachineError::ReplayInputDivergence {
+                    op_key,
+                    recorded_digest: "<missing_readonly_input_digest>".to_string(),
+                    attempted_digest,
+                });
+            }
+
+            self.replay_cursor += 1;
+            match (&contract.kind, historical_outcome) {
+                (EffectKind::ExternalWrite, Some((JournalEventType::ReceiptCommitted, p))) => {
+                    self.replayed_hits += 1;
+                    let resolved = self.resolve_if_blob(p)?;
+                    return Ok(Val::Outcome(OutcomeVal::Committed(Box::new(resolved))));
+                }
+                (EffectKind::ExternalWrite, Some((JournalEventType::ReceiptFailed, p))) => {
+                    self.replayed_hits += 1;
+                    let resolved = self.resolve_if_blob(p)?;
+                    return Ok(Val::Outcome(OutcomeVal::Failed(Box::new(resolved))));
+                }
+                (EffectKind::ExternalWrite, Some((JournalEventType::ReceiptConflict, _))) => {
+                    self.replayed_hits += 1;
+                    return Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(expected_op_id))));
+                }
+                (EffectKind::ExternalWrite, Some((JournalEventType::MarkedUnknown, _)))
+                | (EffectKind::ExternalWrite, None) => {
+                    if !self.retry_unknown_on_restart {
+                        self.replayed_hits += 1;
+                        return Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(expected_op_id))));
+                    }
+                    is_retry = true;
+                }
+                (EffectKind::ReadOnly, Some((_, p))) => {
+                    self.replayed_hits += 1;
+                    let resolved = self.resolve_if_blob(p)?;
+                    return Ok(resolved);
+                }
+                (_, Some((_, p))) => {
+                    self.replayed_hits += 1;
+                    let resolved = self.resolve_if_blob(p)?;
+                    return Ok(resolved);
+                }
+                (_, None) => {
+                    return Ok(Val::Outcome(OutcomeVal::Unknown(Box::new(expected_op_id))));
+                }
+            }
+        } else if let Some((et, payload, rec_ro_digest)) = self
             .ledger
             .get_recorded_outcome_for_op(&self.instance_id, op_id)?
         {
+            // Tail/event-handler idempotent lookup against already-recorded ledger state
             if contract.kind == EffectKind::ReadOnly {
                 match rec_ro_digest {
                     Some(rec_digest) if rec_digest == attempted_digest => {}
@@ -264,11 +607,13 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                 }
                 (EffectKind::ExternalWrite, JournalEventType::ReceiptCommitted) => {
                     self.replayed_hits += 1;
-                    return Ok(Val::Outcome(OutcomeVal::Committed(Box::new(payload))));
+                    let resolved = self.resolve_if_blob(payload)?;
+                    return Ok(Val::Outcome(OutcomeVal::Committed(Box::new(resolved))));
                 }
                 (EffectKind::ExternalWrite, JournalEventType::ReceiptFailed) => {
                     self.replayed_hits += 1;
-                    return Ok(Val::Outcome(OutcomeVal::Failed(Box::new(payload))));
+                    let resolved = self.resolve_if_blob(payload)?;
+                    return Ok(Val::Outcome(OutcomeVal::Failed(Box::new(resolved))));
                 }
                 (EffectKind::ExternalWrite, JournalEventType::MarkedUnknown) => {
                     if !self.retry_unknown_on_restart {
@@ -279,7 +624,8 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                 }
                 _ => {
                     self.replayed_hits += 1;
-                    return Ok(payload);
+                    let resolved = self.resolve_if_blob(payload)?;
+                    return Ok(resolved);
                 }
             }
         }
@@ -386,6 +732,36 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
         _left: &CoreExpr,
         _right: &CoreExpr,
     ) -> Result<RaceResolution, MachineError> {
+        // Consume recorded RaceStarted during replay WITHOUT duplicating journal entries (closes P1-02!).
+        if self.replay_cursor < self.replay_steps.len() {
+            let step = self.replay_steps[self.replay_cursor].clone();
+            let LiveRecordedStep::RaceStart {
+                site_id: expected_site,
+                winner_is_left,
+                loser_executed,
+            } = step
+            else {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: step.describe(),
+                    attempted_op_key: format!("race_start:{}", site_id.0),
+                });
+            };
+            if expected_site != site_id.0 {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: format!("race_start:{expected_site}"),
+                    attempted_op_key: format!("race_start:{}", site_id.0),
+                });
+            }
+            self.replay_cursor += 1;
+            self.replayed_hits += 1;
+            return Ok(RaceResolution {
+                winner_is_left,
+                execute_loser_for_pending: loser_executed,
+            });
+        }
+
         self.ledger.record_race_started(
             &self.instance_id,
             self.epoch,
@@ -407,6 +783,32 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
         loser_executed: bool,
         loser_touched_ops: &[OperationId],
     ) -> Result<Vec<OperationId>, MachineError> {
+        // Consume recorded RaceResolved during replay WITHOUT duplicating journal entries (closes P1-02!).
+        if self.replay_cursor < self.replay_steps.len() {
+            let step = self.replay_steps[self.replay_cursor].clone();
+            let LiveRecordedStep::RaceFinish {
+                site_id: expected_site,
+                pending_loser_ops,
+            } = step
+            else {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: step.describe(),
+                    attempted_op_key: format!("race_finish:{}", site_id.0),
+                });
+            };
+            if expected_site != site_id.0 {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: format!("race_finish:{expected_site}"),
+                    attempted_op_key: format!("race_finish:{}", site_id.0),
+                });
+            }
+            self.replay_cursor += 1;
+            self.replayed_hits += 1;
+            return Ok(pending_loser_ops);
+        }
+
         let obls = self.ledger.list_obligations(&self.instance_id)?;
         let unsettled_keys: BTreeSet<String> = obls
             .into_iter()
@@ -441,6 +843,55 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
     ) -> Result<Val, MachineError> {
         let action_digest =
             action.canonical_digest(evaluated_comp_key.as_deref(), evaluated_payload.as_ref());
+        let target_key = target_ref.canonical_key();
+
+        // Consume recorded ObligationOpRecorded during replay WITHOUT re-querying worker or duplicating rows (closes P1-03!).
+        if self.replay_cursor < self.replay_steps.len() {
+            let step = self.replay_steps[self.replay_cursor].clone();
+            let LiveRecordedStep::ObligationOp {
+                site_id: expected_site,
+                op_key: expected_op_key,
+                action_digest: expected_digest,
+                result,
+            } = step
+            else {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: step.describe(),
+                    attempted_op_key: format!("obl:{}:{target_key}", site_id.0),
+                });
+            };
+            if expected_site != site_id.0 || expected_op_key != target_key {
+                return Err(MachineError::ReplayOrderDivergence {
+                    cursor: self.replay_cursor,
+                    expected_op_key: format!("obl:{expected_site}:{expected_op_key}"),
+                    attempted_op_key: format!("obl:{}:{target_key}", site_id.0),
+                });
+            }
+            if !expected_digest.is_empty() && expected_digest != action_digest {
+                return Err(MachineError::ReplayInputDivergence {
+                    op_key: target_key,
+                    recorded_digest: expected_digest,
+                    attempted_digest: action_digest,
+                });
+            }
+            self.replay_cursor += 1;
+            self.replayed_hits += 1;
+            // Crash-recovery for Compensate: if the child outbox row is still unclaimed (`DISPATCHED`),
+            // dispatch it now so compensation actually completes on resume (closes P1-01!).
+            if matches!(action, ObligationAction::Compensate { .. })
+                && let Val::OpRef(ref child_op) = result
+            {
+                self.dispatch_pending_compensation_child(
+                    child_op,
+                    comp_contract,
+                    evaluated_payload.as_ref(),
+                )?;
+            }
+            return self.resolve_if_blob(result);
+        }
+
+        let mut spawned_comp: Option<(OperationId, Val)> = None;
         let ledger_op = match action {
             ObligationAction::Settle => LedgerObligationOp::Settle,
             ObligationAction::Escalate { queue, .. } => LedgerObligationOp::Escalate {
@@ -459,9 +910,15 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                 );
                 let q_input = Val::record([
                     ("item_key", Val::Str(query_entity_key.clone())),
-                    ("order_id", Val::Str(query_entity_key)),
+                    ("order_id", Val::Str(query_entity_key.clone())),
                     ("target_effect", Val::Str(target_ref.namespace.clone())),
                 ]);
+                // Look up declared contract version from Program contracts instead of hardcoding 1 (closes P2-01!).
+                let q_contract_ver = self
+                    .contracts
+                    .get(query_effect)
+                    .map(|c| c.version)
+                    .unwrap_or(1);
                 let att = self.next_readonly_attempt(query_effect);
                 let (query_result, evidence_committed) = match self.worker.invoke_readonly(
                     &self.instance_id,
@@ -469,7 +926,7 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                     att,
                     &q_op,
                     query_effect,
-                    1,
+                    q_contract_ver,
                     self.deadline_ms,
                     &q_input,
                     self.blobs,
@@ -477,15 +934,9 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                 ) {
                     Ok(WorkerMessage::Completed { output, .. }) => {
                         self.live_dispatches += 1;
-                        if let Some(b) = extract_committed_bool(&output) {
-                            (Val::ResultOk(Box::new(Val::Bool(b))), Some(b))
-                        } else {
-                            (
-                                Val::ResultErr(Box::new(Val::Str(
-                                    "RECONCILE_NON_BOOLEAN_RESPONSE".to_string(),
-                                ))),
-                                None,
-                            )
+                        match extract_query_fact(&output, &query_entity_key) {
+                            Ok(b) => (Val::ResultOk(Box::new(Val::Bool(b))), Some(b)),
+                            Err(msg) => (Val::ResultErr(Box::new(Val::Str(msg))), None),
                         }
                     }
                     Ok(WorkerMessage::Failed { error, .. }) => {
@@ -539,6 +990,7 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
                     }
                     None => (1, None, None),
                 };
+                spawned_comp = Some((child_op.clone(), payload.clone()));
                 LedgerObligationOp::Compensate {
                     child_op_id: child_op,
                     comp_effect_id: comp_effect.clone(),
@@ -559,17 +1011,46 @@ impl InteractionHandler for LiveWorkerHandler<'_> {
             ledger_op,
             self.now_ms,
         )?;
+
+        // Immediately dispatch the spawned compensation child outbox attempt to the live worker (closes P1-01!).
+        if let Some((child_op, comp_payload)) = spawned_comp {
+            self.dispatch_pending_compensation_child(&child_op, comp_contract, Some(&comp_payload))?;
+        }
         Ok(out)
     }
 }
 
-/// Extract a strict boolean `committed` answer from a worker's read-only query response.
-/// Accepts either bare `Val::Bool(b)` or a record containing `{ "committed": Bool(b) }`.
-pub fn extract_committed_bool(val: &Val) -> Option<bool> {
+/// Parse and verify a worker's read-only query response against `expected_item_key` (closes P1-07!).
+/// - Bare `Val::Bool(b)` is accepted directly.
+/// - `Val::Record` requires `committed: Bool`, and if `item_key` or `order_id` is present in the
+///   record, it MUST match `expected_item_key` verbatim (rejects spoofed/mismatched identities!).
+pub fn extract_query_fact(val: &Val, expected_item_key: &str) -> Result<bool, String> {
     if let Some(b) = val.as_bool() {
-        return Some(b);
+        return Ok(b);
     }
-    val.get_field("committed").and_then(Val::as_bool)
+    if let Val::Record(map) = val {
+        for field in ["item_key", "order_id"] {
+            if let Some(id_val) = map.get(field) {
+                let Some(s) = id_val.as_str() else {
+                    return Err(format!(
+                        "QUERY_ITEM_KEY_INVALID: response `{field}` must be a string, got {id_val:?}"
+                    ));
+                };
+                if s != expected_item_key {
+                    return Err(format!(
+                        "QUERY_ITEM_KEY_MISMATCH: expected `{expected_item_key}`, worker returned `{field}={s}`"
+                    ));
+                }
+            }
+        }
+        return map
+            .get("committed")
+            .and_then(Val::as_bool)
+            .ok_or_else(|| format!("QUERY_MISSING_COMMITTED_BOOL: response {val:?}"));
+    }
+    Err(format!(
+        "QUERY_NON_BOOLEAN_RESPONSE: expected Bool or Record{{committed: Bool}}, got {val:?}"
+    ))
 }
 
 /// Execute a Mneme program live against SQLite WAL `Ledger`, `BlobStore`, and a real subprocess worker.
@@ -610,8 +1091,28 @@ pub fn run_live_workflow(
         Err(e) => return Err(format!("load instance `{instance_id}`: {e}")),
     };
 
+    // Load causal history for unified prefix replay ONLY when executing the main workflow entrypoint
+    let prior_events = if resumed_existing_instance && matches!(mode, LiveRunMode::Workflow(_)) {
+        Some(
+            ledger
+                .list_events(instance_id)
+                .map_err(|e| format!("load journal events for replay: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let (run_res, live_dispatches, replayed_hits, persisted_chunks, discarded_chunks) = {
-        let mut handler = LiveWorkerHandler::new(instance_id, epoch, ledger, blobs, worker, cfg);
+        let mut handler = LiveWorkerHandler::new(
+            instance_id,
+            epoch,
+            program.contracts.clone(),
+            prior_events.as_deref(),
+            ledger,
+            blobs,
+            worker,
+            cfg,
+        );
         let mut machine = Machine::new(program, &mut handler);
         let r = match mode {
             LiveRunMode::Workflow(args) => machine.run_workflow_validated(args),
@@ -691,6 +1192,7 @@ pub enum LiveMigrateOutcome {
     DryRunMigratePlan,
     Rejected,
     Pinned,
+    PostPreFetchRejected,
     PostPreFetchNotUpgradeable,
     CasConflict,
 }
@@ -733,7 +1235,8 @@ pub struct LiveMigrateReport {
 /// End-to-end automated cross-version migration & takeover executor (`mneme migrate`):
 /// 1. Verifies takeover on the current atomic snapshot.
 /// 2. If `RolloutDecision::Migrate` is emitted, executes every L4-synthesized `PreFetchQuery`
-///    against the live old-release worker and atomically records canonical `PreFetchedEvidence`.
+///    against the live old-release worker (validating response item_key identity) and atomically
+///    records canonical `PreFetchedEvidence`.
 /// 3. Re-verifies the updated snapshot to obtain an unforgeable `TakeoverTicket` (never bypasses L0–L4!).
 /// 4. Commits ticket-authorized Fencing CAS (`fencing_epoch += 1`, switching `artifact_id` to `new_prog`).
 #[allow(clippy::too_many_arguments)]
@@ -929,9 +1432,9 @@ pub fn execute_live_migration(
                     })?;
                 let committed = match reply {
                     WorkerMessage::Completed { output, .. } => {
-                        extract_committed_bool(&output).ok_or_else(|| {
+                        extract_query_fact(&output, &step.item_key).map_err(|msg| {
                             format!(
-                                "pre-fetch query `{}` for `{}` returned non-boolean payload: {output:?}",
+                                "pre-fetch query `{}` for `{}` failed validation: {msg}",
                                 q_eff.0, step.item_key
                             )
                         })?
@@ -992,22 +1495,44 @@ pub fn execute_live_migration(
                 instance_id,
                 epistemic_ctx,
             );
-            if final_rep.decision != RolloutDecision::Upgrade {
-                return Ok(LiveMigrateReport {
-                    schema_version: "mneme.migrate.v1".to_string(),
-                    instance_id: instance_id.to_string(),
-                    old_artifact: old_prog.artifact_id.0.clone(),
-                    new_artifact: new_prog.artifact_id.0.clone(),
-                    outcome: LiveMigrateOutcome::PostPreFetchNotUpgradeable,
-                    previous_epoch: prev_epoch,
-                    new_epoch: None,
-                    planned_pre_fetches: pre_fetch_plan,
-                    executed_pre_fetches: executed,
-                    initial_verification: initial,
-                    final_verification: Some(final_rep),
-                    detail: "Re-verification after pre-fetch did not converge to Upgrade; CAS aborted"
-                        .to_string(),
-                });
+            match final_rep.decision.clone() {
+                RolloutDecision::Upgrade => {}
+                RolloutDecision::Reject { violations } => {
+                    return Ok(LiveMigrateReport {
+                        schema_version: "mneme.migrate.v1".to_string(),
+                        instance_id: instance_id.to_string(),
+                        old_artifact: old_prog.artifact_id.0.clone(),
+                        new_artifact: new_prog.artifact_id.0.clone(),
+                        outcome: LiveMigrateOutcome::PostPreFetchRejected,
+                        previous_epoch: prev_epoch,
+                        new_epoch: None,
+                        planned_pre_fetches: pre_fetch_plan,
+                        executed_pre_fetches: executed,
+                        initial_verification: initial,
+                        final_verification: Some(final_rep),
+                        detail: format!(
+                            "Re-verification after pre-fetch was REJECTED: {}",
+                            violations.join("; ")
+                        ),
+                    });
+                }
+                _ => {
+                    return Ok(LiveMigrateReport {
+                        schema_version: "mneme.migrate.v1".to_string(),
+                        instance_id: instance_id.to_string(),
+                        old_artifact: old_prog.artifact_id.0.clone(),
+                        new_artifact: new_prog.artifact_id.0.clone(),
+                        outcome: LiveMigrateOutcome::PostPreFetchNotUpgradeable,
+                        previous_epoch: prev_epoch,
+                        new_epoch: None,
+                        planned_pre_fetches: pre_fetch_plan,
+                        executed_pre_fetches: executed,
+                        initial_verification: initial,
+                        final_verification: Some(final_rep),
+                        detail: "Re-verification after pre-fetch did not converge to Upgrade; CAS aborted"
+                            .to_string(),
+                    });
+                }
             }
             let Some(ref ticket) = final_rep.takeover_ticket else {
                 return Err("post-prefetch verification returned Upgrade without ticket".to_string());

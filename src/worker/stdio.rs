@@ -317,6 +317,7 @@ impl StdioWorkerClient {
                     correlation_id,
                     instance_id: ev_inst,
                     emitter_epoch,
+                    decision_bearing,
                     ..
                 } => {
                     if ev_inst != instance_id
@@ -326,6 +327,12 @@ impl StdioWorkerClient {
                         return Err(WorkerError::Protocol(format!(
                             "EVENT_IDENTITY_MISMATCH: expected ({instance_id}, {}, epoch={fencing_epoch}), got ({ev_inst}, {correlation_id}, epoch={emitter_epoch})",
                             attempt_id.0
+                        )));
+                    }
+                    if decision_bearing {
+                        return Err(WorkerError::Protocol(format!(
+                            "READONLY_DECISION_STREAM_UNSUPPORTED: readonly effect `{}` emitted decision_bearing stream event",
+                            effect_id.0
                         )));
                     }
                 }
@@ -345,12 +352,24 @@ impl StdioWorkerClient {
                             attempt_id.0, rep_att.0
                         )));
                     }
+                    let op_key = op_id.canonical_key();
                     for bref in blob_refs {
-                        blobs.get(bref).map_err(|e| {
+                        let raw = blobs.get(bref).map_err(|e| {
                             WorkerError::Protocol(format!(
                                 "INVALID_RESPONSE_BLOB_REF `{}`: {e:?}",
                                 bref.blake3
                             ))
+                        })?;
+                        if raw.len() as u64 != bref.len_bytes {
+                            return Err(WorkerError::Protocol(format!(
+                                "INVALID_RESPONSE_BLOB_REF `{}`: len_bytes mismatch (claimed {}, actual {})",
+                                bref.blake3,
+                                bref.len_bytes,
+                                raw.len()
+                            )));
+                        }
+                        blobs.pin_to_obligation(&bref.blake3, &op_key).map_err(|e| {
+                            WorkerError::Io(format!("pin readonly response blob `{}`: {e:?}", bref.blake3))
                         })?;
                     }
                     return Ok(reply);

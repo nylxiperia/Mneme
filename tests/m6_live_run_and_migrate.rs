@@ -660,3 +660,242 @@ fn m6_live_migrate_rejects_amnesic_case7_without_mutation_and_reconciles_unknown
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m6_audit_compensate_dispatch_blob_resume_symmetry_dryrun_and_query_identity() {
+    use mneme::live::extract_query_fact;
+
+    // 1. P1-07: extract_query_fact rejects spoofed/mismatched item_key
+    assert_eq!(extract_query_fact(&Val::Bool(true), "ord-3"), Ok(true));
+    assert_eq!(
+        extract_query_fact(
+            &Val::record([
+                ("item_key", Val::Str("ord-3".to_string())),
+                ("committed", Val::Bool(false)),
+            ]),
+            "ord-3",
+        ),
+        Ok(false)
+    );
+    let mismatch = extract_query_fact(
+        &Val::record([
+            ("item_key", Val::Str("ord-999".to_string())),
+            ("committed", Val::Bool(true)),
+        ]),
+        "ord-3",
+    );
+    assert!(
+        matches!(mismatch, Err(ref m) if m.contains("QUERY_ITEM_KEY_MISMATCH")),
+        "mismatched item_key must be rejected"
+    );
+
+    let dir = std::env::temp_dir().join(format!("mneme_m6_audit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let db_path = dir.join("ledger.db");
+    let py = probe_python_runtime().expect("Python 3.10+ required");
+    let py_script = manifest_dir().join("sdk").join("python").join("mneme_worker.py");
+    let py_script_s = py_script.to_str().expect("utf8");
+
+    // 2. P1-01 + P1-03 + P1-04: real `obligation compensate(...)` dispatches child worker AND
+    //    spilled BlobRef (`--max-inline-bytes 16`) produces IDENTICAL value & trace_hash on resume!
+    const COMP_WF: &str = r#"
+artifact "live-comp-v1";
+semantics 1;
+fuel 10000;
+
+effect "billing.charge" external_write {
+    version: 1,
+    delivery: no_auto_retry,
+    dedup: idempotent_by("idemp_key", 86400000),
+    compensate: "billing.refund",
+}
+
+effect "billing.refund" external_write {
+    version: 1,
+    delivery: auto_retry(2, 100),
+    dedup: idempotent_by("idemp_key", 86400000),
+}
+
+workflow checkout_and_compensate(order_id) {
+    perform @s_chg "billing.charge"(order_id, {
+        order_id: order_id,
+        idemp_key: concat("chg:", order_id),
+    }) -> out;
+    match out {
+        Committed(v) => return Ok(v);
+        Failed(e) => return Err(e);
+        Unknown(op_ref) => {
+            obligation @s_comp compensate(op_ref, "billing.refund", concat("ref:", order_id), {
+                order_id: order_id,
+                idemp_key: concat("ref:", order_id),
+            }) -> child_ref;
+            return Ok(child_ref);
+        }
+    }
+}
+
+on_late_event(ev, op_ref) {
+    obligation @s_comp_late compensate(op_ref, "billing.refund", concat("ref:", ev.order_id), {
+        order_id: ev.order_id,
+        idemp_key: concat("ref:", ev.order_id),
+    }) -> child_ref;
+    return Ok(child_ref);
+}
+"#;
+    let comp_path = dir.join("comp.mn");
+    std::fs::write(&comp_path, COMP_WF).expect("write comp");
+
+    // Run 1 with tiny `--max-inline-bytes 16` forcing BlobRef spill to default `<ledger>.blobs`!
+    let r1 = Command::new(mneme_exe())
+        .args([
+            "run",
+            "--program",
+            comp_path.to_str().expect("p"),
+            "--ledger",
+            db_path.to_str().expect("db"),
+            "--instance",
+            "inst-blob-comp",
+            "--worker",
+            &py,
+            "--worker-arg",
+            py_script_s,
+            "--worker-arg",
+            "--example-billing",
+            "--args",
+            r#"[{"Str":"ord-blob"}]"#,
+            "--max-inline-bytes",
+            "16",
+            "--now-ms",
+            "1000",
+        ])
+        .output()
+        .expect("run 1");
+    assert!(
+        r1.status.success(),
+        "run 1 failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let rep1: Value = serde_json::from_slice(&r1.stdout).expect("rep1");
+
+    // Run 2 (cross-process resume): MUST resolve spilled BlobRef & match exact value + trace_hash!
+    let r2 = Command::new(mneme_exe())
+        .args([
+            "run",
+            "--program",
+            comp_path.to_str().expect("p"),
+            "--ledger",
+            db_path.to_str().expect("db"),
+            "--instance",
+            "inst-blob-comp",
+            "--worker",
+            &py,
+            "--worker-arg",
+            py_script_s,
+            "--worker-arg",
+            "--example-billing",
+            "--args",
+            r#"[{"Str":"ord-blob"}]"#,
+            "--max-inline-bytes",
+            "16",
+            "--now-ms",
+            "1010",
+        ])
+        .output()
+        .expect("run 2");
+    assert!(
+        r2.status.success(),
+        "run 2 resume failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let rep2: Value = serde_json::from_slice(&r2.stdout).expect("rep2");
+    assert_eq!(rep2["live_dispatches"], 0);
+    assert_eq!(rep2["replayed_hits"], 1);
+    assert_eq!(rep2["value"], rep1["value"], "spilled BlobRef replay must return identical Val");
+    assert_eq!(rep2["trace_hash"], rep1["trace_hash"], "spilled BlobRef replay must preserve trace_hash");
+
+    // 3. P2-02: `mneme migrate --dry-run --blob-dir <missing>` MUST succeed AND NOT create --blob-dir!
+    let dry_blob_dir = dir.join("should_not_be_created");
+    let out_dry = Command::new(mneme_exe())
+        .args([
+            "migrate",
+            "--old",
+            comp_path.to_str().expect("p"),
+            "--new",
+            comp_path.to_str().expect("p"),
+            "--ledger",
+            db_path.to_str().expect("db"),
+            "--instance",
+            "inst-blob-comp",
+            "--args",
+            r#"[{"Str":"ord-blob"}]"#,
+            "--blob-dir",
+            dry_blob_dir.to_str().expect("d"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("dry run");
+    assert!(
+        out_dry.status.success(),
+        "dry run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_dry.stdout),
+        String::from_utf8_lossy(&out_dry.stderr)
+    );
+    assert!(
+        !dry_blob_dir.exists(),
+        "migrate --dry-run MUST NOT create --blob-dir on disk!"
+    );
+
+    // 4. Trigger real `obligation compensate(...)` via `--late-event`: child obligation MUST be dispatched & committed!
+    let r_comp = Command::new(mneme_exe())
+        .args([
+            "run",
+            "--program",
+            comp_path.to_str().expect("p"),
+            "--ledger",
+            db_path.to_str().expect("db"),
+            "--instance",
+            "inst-blob-comp",
+            "--worker",
+            &py,
+            "--worker-arg",
+            py_script_s,
+            "--worker-arg",
+            "--example-billing",
+            "--late-event",
+            r#"{"Record":{"order_id":{"Str":"ord-blob"}}}"#,
+            "--target-effect",
+            "billing.charge",
+            "--target-key",
+            "ord-blob",
+            "--now-ms",
+            "1020",
+        ])
+        .output()
+        .expect("run comp");
+    assert!(
+        r_comp.status.success(),
+        "compensate late-event failed: {}",
+        String::from_utf8_lossy(&r_comp.stderr)
+    );
+    let comp_rep: Value = serde_json::from_slice(&r_comp.stdout).expect("comp_rep");
+    assert_eq!(
+        comp_rep["live_dispatches"], 1,
+        "obligation compensate MUST actually dispatch the child refund worker!"
+    );
+    {
+        let ledger = Ledger::open_existing_read_only(&db_path).expect("ro");
+        let obls = ledger.list_obligations("inst-blob-comp").expect("obls");
+        let child = obls
+            .iter()
+            .find(|o| o.effect_id.0 == "billing.refund")
+            .expect("child refund obligation must exist");
+        assert_eq!(
+            child.state,
+            ObligationState::CommittedUnconsumed,
+            "dispatched compensation child must reach CommittedUnconsumed (not stuck in Requested!)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -501,15 +501,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut blobs = match blob_dir {
-                Some(ref dir) => match BlobStore::open_dir(dir) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("open blob-dir `{dir}`: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => BlobStore::in_memory(),
+            // Default to persistent `<ledger>.blobs` so cross-process resume can always resolve
+            // spilled BlobRefs symmetrically with the first run (closes P1-04!).
+            let default_blob_dir = format!("{ledger}.blobs");
+            let resolved_blob_dir = blob_dir.as_deref().unwrap_or(&default_blob_dir);
+            let mut blobs = match BlobStore::open_dir(resolved_blob_dir) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("open blob-dir `{resolved_blob_dir}`: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
             let wargs_ref: Vec<&str> = worker_args.iter().map(String::as_str).collect();
             let mut client = match StdioWorkerClient::spawn(&worker, &wargs_ref) {
@@ -606,15 +607,20 @@ fn main() -> ExitCode {
                     }
                 }
             };
-            let mut blobs = match blob_dir {
-                Some(ref dir) => match BlobStore::open_dir(dir) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("open blob-dir `{dir}`: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => BlobStore::in_memory(),
+            // Dry-run guarantees zero filesystem side effects (never create `--blob-dir` or `.pins.lock`; closes P2-02!).
+            let mut blobs = if dry_run {
+                BlobStore::in_memory()
+            } else {
+                match blob_dir {
+                    Some(ref dir) => match BlobStore::open_dir(dir) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("open blob-dir `{dir}`: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    None => BlobStore::in_memory(),
+                }
             };
             let epi_ctx = match (target_effect, query_effect, items) {
                 (Some(te), Some(qe), Some(items_csv)) => {
@@ -677,7 +683,8 @@ fn main() -> ExitCode {
                         | LiveMigrateOutcome::MigratedAndUpgraded
                         | LiveMigrateOutcome::DryRunUpgradeReady
                         | LiveMigrateOutcome::DryRunMigratePlan => ExitCode::SUCCESS,
-                        LiveMigrateOutcome::Rejected => ExitCode::from(2),
+                        LiveMigrateOutcome::Rejected
+                        | LiveMigrateOutcome::PostPreFetchRejected => ExitCode::from(2),
                         LiveMigrateOutcome::Pinned
                         | LiveMigrateOutcome::PostPreFetchNotUpgradeable => ExitCode::from(3),
                         LiveMigrateOutcome::CasConflict => ExitCode::from(4),
