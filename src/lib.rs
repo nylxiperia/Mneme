@@ -12,6 +12,8 @@ pub mod blob;
 pub mod cli_m3;
 #[cfg(feature = "demos")]
 pub mod eval_harness;
+#[cfg(feature = "gate0")]
+pub mod gate0;
 pub mod ir;
 pub mod ledger;
 #[cfg(feature = "worker-process")]

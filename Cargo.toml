@@ -12,6 +12,7 @@ symbolic-l4 = ["dep:oxidd"]
 worker-process = ["dep:process-wrap"]
 lsp = ["dep:lsp-server"]
 demos = []
+gate0 = ["worker-process"]
 
 [[bin]]
 name = "mneme"
@@ -84,6 +85,16 @@ path = "tests/m8_source_patch_and_mcp.rs"
 name = "wave0_p0_regressions"
 path = "tests/wave0_p0_regressions.rs"
 required-features = ["cli"]
+
+[[test]]
+name = "gate0_benchmark"
+path = "tests/gate0_benchmark.rs"
+required-features = ["gate0"]
+
+[[example]]
+name = "gate0_mcp_tool"
+path = "examples/gate0_mcp_tool.rs"
+required-features = ["gate0"]
 
 [dependencies]
 blake3 = "1.8"
