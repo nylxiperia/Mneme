@@ -1,0 +1,19 @@
+[package]
+name = "mneme-gate"
+version.workspace = true
+edition.workspace = true
+description = "40-line declarative contract compiler, Crash-Cut auditor, F13 zero-trust takeover verifier, adversarial simulation range, and CI gatekeeper CLI"
+license.workspace = true
+
+[[bin]]
+name = "mneme"
+path = "src/main.rs"
+
+[dependencies]
+mneme-kernel = { path = "../mneme-kernel" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

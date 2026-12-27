@@ -1,0 +1,52 @@
+# 40-line Mneme Contract: DB Primary-Replica Cutover + Crash-Cuts + Last Safe Exit
+name = "db-primary-cutover"
+description = "Audits a DB cutover script for Last Safe Exit violations (prematurely dropping old primary) and kill -9 crash-cut recoverability."
+states = ["replica_lagging", "replica_synced", "promoted", "old_dropped_doomed", "done"]
+initial = ["replica_lagging", "replica_synced"]
+goal = ["done"]
+residual_names = ["ops_cost", "data_loss_risk"]
+residual_caps = [12, 0]
+max_steps = 7
+
+[[assumptions]]
+id = "DB-1"
+description = "Replica LSN check is strongly consistent with committed primary WAL."
+
+[[effects]]
+name = "check_replica_lsn"
+pre = ["replica_lagging", "replica_synced", "promoted"]
+transitions = [
+  { from = "replica_lagging", obs = "lagging", cost = [1, 0], to = "replica_lagging" },
+  { from = "replica_synced", obs = "synced", cost = [1, 0], to = "replica_synced" },
+  { from = "promoted", obs = "already_promoted", cost = [1, 0], to = "promoted" },
+]
+
+[[effects]]
+name = "wait_wal_catchup"
+pre = ["replica_lagging"]
+transitions = [
+  { from = "replica_lagging", obs = "caught_up", cost = [2, 0], to = "replica_synced" },
+]
+
+[[effects]]
+name = "promote_replica"
+pre = ["replica_synced"]
+crash_cut = true
+transitions = [
+  { from = "replica_synced", obs = "promoted_ok", cost = [2, 0], to = "promoted" },
+]
+
+[[effects]]
+name = "drop_old_primary_early"
+pre = ["replica_lagging", "replica_synced"]
+transitions = [
+  { from = "replica_lagging", obs = "dropped", cost = [1, 0], to = "old_dropped_doomed" },
+  { from = "replica_synced", obs = "dropped", cost = [1, 0], to = "old_dropped_doomed" },
+]
+
+[[effects]]
+name = "cutover_dns_and_finalize"
+pre = ["promoted"]
+transitions = [
+  { from = "promoted", obs = "dns_switched", cost = [1, 0], to = "done" },
+]

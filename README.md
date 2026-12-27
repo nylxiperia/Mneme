@@ -1,23 +1,40 @@
 # Mneme
 
-**Open-World Epistemic Effect & Obligation Microkernel** — exploring the conceptual frontier of programming languages and execution kernels under partial observability, non-exact quasi-inverses, non-final external drift, and obligation-preserving capability retirement.
+**40-Line Recoverability Contracts · CI Auditor & High-Risk Gatekeeper · Pure Epistemic Microkernel · Lean 4 Certified Verifier**
 
-## Workspace Layout (M9a+)
+> **Core Question**: *Before you deprecate an API, drop IAM privileges, run a DB cutover script, or let an autonomous Agent take an irreversible step — can you mathematically prove that guaranteed bounded recovery still survives, and compute the smallest piece of evidence or authority that must be kept?*
 
-| Crate | Responsibility | Dependencies |
+Mneme intentionally does **not** orchestrate production workflows or integrate with heavy cloud/DB middleware. Your business logic can run in Python, Bash, Temporal, or any Agent framework. Mneme is a pure, textbook-grade formal recoverability engine with four cleanly separated layers:
+
+| Layer | Path | Responsibility & Stack |
 | --- | --- | --- |
-| [`crates/mneme-kernel`](crates/mneme-kernel) | Pure, zero-domain-word 3-primitive mathematical kernel $\mathcal{K}=(S,\mathcal{E},\Phi)$: dual-mode exact solver (Fast Path + Joint $K \subseteq S \times R$ maximal antichains), two-pass Bellman static solver, lossless observational atom & paired-signature bisimulation quotients, and independent pathwise verifier | `serde` only (`unsafe_code = "forbid"`) |
-| [`crates/mneme-ledger`](crates/mneme-ledger) | Purified domain-agnostic SQLite WAL durable ledger: 3-ID identity, atomic outbox, monotonic receipt conflict reducer, zero-mutation cryptographic BLAKE3 read-only snapshots, dual-layer `Evidence` (durable exclusions + directed lease expiry), Fencing Handoff CAS, and deadlock-free Tier-1 Exclusive Borrowing | `rusqlite`, `blake3`, `serde`, `serde_json` (`unsafe_code = "forbid"`) |
+| **Pure Microkernel** | [`crates/mneme-kernel`](crates/mneme-kernel) | Zero-domain-word 3-primitive kernel $\mathcal{K}=(S,\mathcal{E},\Phi)$: shift-normalized **N1 Max-Plus Residual Envelope** solver, arena-indexed **DAG `Policy`**, **N3 Max-Plus Backward Certificate** verifier + independent pathwise oracle, **F11 Receiver-Uniformity** by construction, **F12** explicit horizon, **F13** SHA-256 `ModelDigest`, Last Safe Exit (`viable_first_effects`), paired-signature bisimulation, and isolated `static_query` two-pass Bellman. Pure safe Rust (`serde` only, `unsafe_code = "forbid"`). |
+| **40-Line Contract Gatekeeper & Adversarial Range** | [`crates/mneme-gate`](crates/mneme-gate) + [`contracts/`](contracts) | ~40-line declarative TOML contracts (API deprecation, IAM Agent handoff, DB primary-replica cutover, TTL lease recovery), F10 `K=1` **`--crash-cuts`** (`kill -9`) injector, unified strict `remaining_slack > 0` dual-layer `EvidenceRecord` & F13 zero-trust `TakeoverWitness`, exhaustive adversarial simulation range (`mneme sim`) with isolated `ReceiverRunner`, and CI CLI (`mneme audit / gate / retire / verify-handoff / sim / oracle`). Zero C/FFI deps. |
+| **Offline Synthesis & Falsification** | [`tools/synth/benders_handoff.py`](tools/synth/benders_handoff.py) | **PySAT RC2** Logic-Based Benders / MaxSAT-CEGAR synthesizer driving the real Rust `mneme oracle` binary over large capability catalogs (e.g. $2^{20}$ subsets solved in ~19 ms) + **Z3** SMT soundness/counterexample auditor. Strictly outside the TCB. |
+| **Mechanized Lean 4 Proof** | [`formal/lean/MnemeVerify.lean`](formal/lean/MnemeVerify.lean) | Pure-Std Lean 4 (`v4.37.1`) machine-checked proofs (zero `sorry`, zero non-standard axioms, `lake env leanchecker` verified) of the mathematical specification & reference verifier over unbounded `Nat`: **N1 envelope equivalence**, **N3 backward DAG soundness (F11+F12)**, **execution-level F11 receiver-uniformity**, and **set-based paired-signature bisimulation invariance** (Rust checked-`u64` implementation mirrors these rules and is differentially cross-checked). |
 
-## Quick Verification
+## Quick Start
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# 1. Build & run full Rust regression + 500-game differential fuzzing + adversarial range
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+
+# 2. Last Safe Exit gatekeeper on a 40-line DB cutover contract (with kill -9 crash cuts)
+cargo run --bin mneme -- gate contracts/db-primary-cutover.toml --crash-cuts
+cargo run --bin mneme -- sim  contracts/db-primary-cutover.toml --crash-cuts
+
+# 3. Minimum Sufficient Handoff on API deprecation & IAM Agent privilege downgrade
+cargo run --bin mneme -- retire contracts/api-deprecation.toml --minimize-transfer
+cargo run --bin mneme -- retire contracts/iam-agent-handoff.toml --minimize-transfer
+
+# 4. Offline PySAT RC2 Logic Benders + Z3 audit over 2^20 catalog subsets
+python tools/synth/benders_handoff.py --mneme-bin target/debug/mneme --contract contracts/large-retire-20cap.toml --z3-audit-n1
 ```
 
 ## Historical Archives
 
-The earlier M1–M8 `.mn` surface-language prototype and Gate-0 falsification benchmark are preserved intact in Git history:
-- `git checkout archive/m1-m8-mn-prototype`
-- `git checkout archive/gate0-falsification`
+Earlier experimental phases are preserved intact in Git history:
+- `archive/m1-m8-mn-prototype` — M1–M8 `.mn` surface language prototype
+- `archive/gate0-falsification` — Gate-0 falsification benchmark
+- commit `fd43ea1` — M9a SQLite WAL orchestration ledger baseline (`crates/mneme-ledger`)

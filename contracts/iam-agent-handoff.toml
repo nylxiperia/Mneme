@@ -1,0 +1,56 @@
+# 40-line Mneme Contract: Cross-Privilege IAM Downgrade & Agent Handoff (F11 Showcase)
+name = "iam-agent-handoff"
+description = "Privileged Admin Agent hands off an incident to Restricted Junior Agent; proves F11 Receiver-Uniformity blocks redacted smuggling while 1-bit certified evidence suffices."
+states = ["key_leaked_admin", "key_clean_admin", "key_leaked_junior", "key_clean_junior", "resolved"]
+initial = ["key_leaked_admin", "key_clean_admin"]
+goal = ["resolved"]
+residual_names = ["latency_cost", "blast_radius"]
+residual_caps = [8, 1]
+max_steps = 4
+
+[[assumptions]]
+id = "IAM-1"
+description = "Junior agent has zero access to admin audit logs after handoff."
+
+[[effects]]
+name = "admin_audit_secret_logs"
+pre = ["key_leaked_admin", "key_clean_admin"]
+transitions = [
+  { from = "key_leaked_admin", obs = "leaked", cost = [1, 0], to = "key_leaked_admin" },
+  { from = "key_clean_admin", obs = "clean", cost = [1, 0], to = "key_clean_admin" },
+]
+
+[[effects]]
+name = "drop_admin_role_handoff"
+handoff_boundary = "iam_downgrade"
+pre = ["key_leaked_admin", "key_clean_admin"]
+transitions = [
+  { from = "key_leaked_admin", obs = "redacted", cost = [1, 0], to = "key_leaked_junior" },
+  { from = "key_clean_admin", obs = "redacted", cost = [1, 0], to = "key_clean_junior" },
+]
+
+[[effects]]
+name = "junior_rotate_and_revoke"
+pre = ["key_leaked_junior"]
+transitions = [
+  { from = "key_leaked_junior", obs = "rotated", cost = [2, 1], to = "resolved" },
+]
+
+[[effects]]
+name = "junior_close_ticket"
+pre = ["key_clean_junior"]
+transitions = [
+  { from = "key_clean_junior", obs = "closed", cost = [1, 0], to = "resolved" },
+]
+
+[[catalog]]
+id = "signed_leak_boolean"
+cost = 1
+description = "1-bit signed boolean verdict (leaked vs clean) without exposing audit logs"
+split_handoff = { effect = "drop_admin_role_handoff", from = "key_leaked_admin", new_obs = "sig_leaked" }
+
+[[catalog]]
+id = "keep_full_admin_logs_read"
+cost = 10
+description = "Grant junior agent read access to sensitive admin audit logs"
+split_handoff = { effect = "drop_admin_role_handoff", from = "key_clean_admin", new_obs = "full_log_clean" }

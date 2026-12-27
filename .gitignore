@@ -1,10 +1,8 @@
 /target/
-*.db
-*.db-wal
-*.db-shm
 *.sqlite
-.ruff_cache/
-__pycache__/
-*.py[cod]
-node_modules/
-
+*.sqlite-wal
+*.sqlite-shm
+/formal/lean/.lake/
+/formal/lean/.beam/
+**/__pycache__/
+*.pyc

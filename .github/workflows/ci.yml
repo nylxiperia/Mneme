@@ -42,3 +42,10 @@ jobs:
 
       - name: Test (workspace)
         run: cargo test --locked --workspace
+
+      - name: Smoke-test textbook contracts via mneme CLI
+        run: |
+          cargo run --locked --bin mneme -- gate contracts/db-primary-cutover.toml --crash-cuts
+          cargo run --locked --bin mneme -- sim contracts/db-primary-cutover.toml --crash-cuts
+          cargo run --locked --bin mneme -- retire contracts/api-deprecation.toml --minimize-transfer
+          cargo run --locked --bin mneme -- retire contracts/iam-agent-handoff.toml --minimize-transfer

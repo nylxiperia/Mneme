@@ -1,0 +1,58 @@
+# 40-line Mneme Contract: Directional Lease Expiry (D2: Intentional Expiry 7 < Zero-Expiry 11)
+name = "lease-ttl-recovery"
+description = "Demonstrates D2: directional expiry preserves durable exclusions so intentional lease expiry + recheck (cost 7) strictly beats zero-expiry fallback (cost 11)."
+states = ["init_a", "init_b", "a_expired", "rel_expired", "b_confirmed", "goal"]
+initial = ["init_a", "init_b"]
+goal = ["goal"]
+residual_names = ["query_cost"]
+residual_caps = [12]
+max_steps = 4
+
+[[assumptions]]
+id = "TTL-1"
+description = "Expired reservation A can only drift to {A, Released}, never to B (durable exclusion)."
+
+[[effects]]
+name = "fast_short_ttl_check"
+pre = ["init_a", "init_b"]
+transitions = [
+  { from = "init_a", obs = "is_a", cost = [1], to = "init_a" },
+  { from = "init_b", obs = "is_b", cost = [1], to = "b_confirmed" },
+]
+
+[[effects]]
+name = "slow_zero_expiry_fallback"
+pre = ["init_a", "init_b"]
+transitions = [
+  { from = "init_a", obs = "safe_done", cost = [11], to = "goal" },
+  { from = "init_b", obs = "safe_done", cost = [11], to = "goal" },
+]
+
+[[effects]]
+name = "let_expire_and_recheck_a"
+pre = ["init_a"]
+transitions = [
+  { from = "init_a", obs = "still_a", cost = [6], to = "a_expired" },
+  { from = "init_a", obs = "released", cost = [6], to = "rel_expired" },
+]
+
+[[effects]]
+name = "finish_a"
+pre = ["a_expired"]
+transitions = [
+  { from = "a_expired", obs = "ok", cost = [0], to = "goal" },
+]
+
+[[effects]]
+name = "finish_rel"
+pre = ["rel_expired"]
+transitions = [
+  { from = "rel_expired", obs = "ok", cost = [0], to = "goal" },
+]
+
+[[effects]]
+name = "finish_b"
+pre = ["b_confirmed"]
+transitions = [
+  { from = "b_confirmed", obs = "ok", cost = [0], to = "goal" },
+]

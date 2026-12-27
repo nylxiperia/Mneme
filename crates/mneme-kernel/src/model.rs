@@ -1,8 +1,15 @@
-//! Core 3-primitive data model `K = (S, E, Φ)` with strict validation and checked arithmetic.
+//! Core 3-primitive data model `K = (S, E, Φ)` with explicit F11 handoff boundaries,
+//! arena-indexed DAG `Policy`, strict validation, checked arithmetic, and canonical digest.
 
-use serde::{Deserialize, Serialize};
+use crate::digest::{ModelDigest, sha256};
+use serde::de::{SeqAccess, Visitor};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+/// Hard safety limit on horizon depth to guarantee bounded stack/memory usage.
+pub const MAX_SAFE_HORIZON: u16 = 256;
 
 /// Compact state index in augmented finite state space `S`.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
@@ -15,6 +22,18 @@ pub struct EffectId(pub u16);
 /// Compact observation symbol index in `Σ`.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub struct ObsId(pub u16);
+
+/// Arena index of a node inside a `Policy` DAG (prevents O(2^H) strategy-tree cloning blowup).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub struct NodeId(pub u32);
+
+/// Explicit capability-handoff boundary identifier (enforces F11 Receiver-Uniformity).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub struct BoundaryId(pub u16);
+
+/// Receiver-visible view identifier produced across a `BoundaryId` handoff.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
+pub struct ViewId(pub u16);
 
 /// Compact set of `StateId`s: zero-allocation `u64` fast path for `num_states <= 64`,
 /// seamless `Vec<u64>` backing for larger state spaces (always canonicalized on semantic ops).
@@ -197,7 +216,7 @@ impl StateSet {
         out
     }
 
-    /// True if any bit is set at index >= `num_states` (catches crafted `Large` words >= 65536!).
+    /// True if any bit is set at index >= `num_states` (catches crafted `Large` words >= 65536).
     pub fn has_bit_at_or_above(&self, num_states: usize) -> bool {
         match self {
             &StateSet::Small(bits) => {
@@ -245,6 +264,43 @@ impl StateSet {
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct ResidualVec<const D: usize>(pub [u64; D]);
 
+impl<const D: usize> Serialize for ResidualVec<D> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tup = serializer.serialize_tuple(D)?;
+        for &v in &self.0 {
+            tup.serialize_element(&v)?;
+        }
+        tup.end()
+    }
+}
+
+impl<'de, const D: usize> Deserialize<'de> for ResidualVec<D> {
+    fn deserialize<De: Deserializer<'de>>(deserializer: De) -> Result<Self, De::Error> {
+        struct ArrVisitor<const N: usize>;
+        impl<'de, const N: usize> Visitor<'de> for ArrVisitor<N> {
+            type Value = [u64; N];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a sequence of {N} u64 residuals")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut arr = [0u64; N];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<u64>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(N + 1, &self));
+                }
+                Ok(arr)
+            }
+        }
+        deserializer
+            .deserialize_tuple(D, ArrVisitor::<D>)
+            .map(ResidualVec)
+    }
+}
+
 impl<const D: usize> ResidualVec<D> {
     pub const fn zero() -> Self {
         Self([0; D])
@@ -279,9 +335,18 @@ impl<const D: usize> ResidualVec<D> {
         }
         true
     }
+
+    /// Componentwise maximum (Max-Plus addition in N1 residual envelopes).
+    pub fn max_componentwise(self, rhs: Self) -> Self {
+        let mut out = [0u64; D];
+        for i in 0..D {
+            out[i] = self.0[i].max(rhs.0[i]);
+        }
+        Self(out)
+    }
 }
 
-/// Explicit external premise attached to a kernel model and transparently echoed in verdicts.
+/// Explicit external premise attached to a kernel model and transparently echoed in every verdict.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
 pub struct AssumptionRef {
     pub id: String,
@@ -290,18 +355,24 @@ pub struct AssumptionRef {
 
 /// Primitive 2: Guarded observation-labelled effect `α = (Pre_α, T_α)`.
 /// `transitions[s]` stores all `(ObsId, ResidualVec<D>, next_state)` edges from `StateId(s)`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+///
+/// When `handoff_boundary` is `Some(b)`, this effect crosses capability-handoff boundary `b`,
+/// and every emitted `ObsId(v)` denotes receiver-visible view `ViewId(v)`. Under F11, all
+/// concrete histories arriving at `(b, ViewId(v))` MUST invoke the exact same receiver continuation.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct GuardedEffect<const D: usize> {
     pub id: EffectId,
     /// Diagnostic label ONLY; execution and validation strictly dispatch by `EffectId` (fixes B8).
     pub label: String,
     pub pre: StateSet,
     pub transitions: Vec<Vec<(ObsId, ResidualVec<D>, StateId)>>,
+    #[serde(default)]
+    pub handoff_boundary: Option<BoundaryId>,
 }
 
 impl<const D: usize> GuardedEffect<D> {
     /// Returns true iff every transition sharing the same `ObsId` across ALL `s ∈ pre`
-    /// incurs the exact same `ResidualVec<D>` (sufficient condition for lossless Fast Path).
+    /// incurs the exact same `ResidualVec<D>`.
     pub fn is_obs_determined(&self) -> bool {
         let mut seen: BTreeMap<ObsId, ResidualVec<D>> = BTreeMap::new();
         for s in self.pre.iter() {
@@ -322,7 +393,7 @@ impl<const D: usize> GuardedEffect<D> {
 }
 
 /// Complete 3-primitive kernel instance `K = (S, E, Φ_goal)`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct KernelModel<const D: usize> {
     pub num_states: usize,
     pub state_labels: Vec<String>,
@@ -332,7 +403,7 @@ pub struct KernelModel<const D: usize> {
 }
 
 /// Bounded adversarial winning objective `Φ = (G, R_max, H)`.
-#[derive(Clone, Eq, PartialEq, Debug)]
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Objective<const D: usize> {
     pub initial_belief: StateSet,
     pub residual_caps: ResidualVec<D>,
@@ -340,48 +411,128 @@ pub struct Objective<const D: usize> {
     pub max_expanded_states: usize,
 }
 
-/// Executable strategy tree returned by the solver and audited by the pathwise verifier.
+/// Node inside an arena-indexed acyclic `Policy` DAG.
+///
+/// Crucially, `Handoff` carries NO sender-local `branches` map: receiver continuations MUST
+/// dispatch solely through `Policy::receiver_roots[&(boundary, ViewId(obs.0))]`, making
+/// F11 strategy-tree history smuggling impossible by construction!
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
-pub enum StrategyNode {
-    /// All active states lie in `Goal` within rectangular caps `R_max`.
+pub enum PolicyNode {
+    /// All active states lie in `Goal` within rectangular caps `R_max` and horizon `H`.
     Done,
-    /// Execute guarded effect `effect_id` and branch strictly on observed `ObsId`.
+    /// Execute non-handoff guarded effect `effect_id` and branch strictly on `ObsId`.
     Effect {
         effect_id: EffectId,
-        branches: BTreeMap<ObsId, StrategyNode>,
+        branches: BTreeMap<ObsId, NodeId>,
     },
+    /// Cross explicit F11 handoff boundary `boundary` via `effect_id`.
+    /// Receiver continuation for emitted `ObsId(v)` is looked up in `Policy::receiver_roots`.
+    Handoff {
+        effect_id: EffectId,
+        boundary: BoundaryId,
+    },
+}
+
+/// Acyclic strategy DAG with explicit F11 receiver-uniformity dispatch table.
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Policy {
+    pub root: NodeId,
+    pub nodes: Vec<PolicyNode>,
+    #[serde(with = "receiver_roots_serde")]
+    pub receiver_roots: BTreeMap<(BoundaryId, ViewId), NodeId>,
+}
+
+mod receiver_roots_serde {
+    use super::{BoundaryId, NodeId, ViewId};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        boundary: BoundaryId,
+        view: ViewId,
+        node: NodeId,
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<(BoundaryId, ViewId), NodeId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let entries: Vec<Entry> = map
+            .iter()
+            .map(|(&(boundary, view), &node)| Entry {
+                boundary,
+                view,
+                node,
+            })
+            .collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(BoundaryId, ViewId), NodeId>, D::Error> {
+        let entries = Vec::<Entry>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for e in entries {
+            map.insert((e.boundary, e.view), e.node);
+        }
+        Ok(map)
+    }
+}
+
+impl Policy {
+    /// Construct a trivial 1-node `Done` policy.
+    pub fn done() -> Self {
+        Self {
+            root: NodeId(0),
+            nodes: vec![PolicyNode::Done],
+            receiver_roots: BTreeMap::new(),
+        }
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<&PolicyNode> {
+        self.nodes.get(id.0 as usize)
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub enum UnsolvableReason {
     NoWinningStrategyWithinHorizon,
-    StaticAtomEmptyIntersection,
     SecondaryResidualCapInfeasible,
+    HandoffReceiverUniformityInfeasible,
 }
 
-/// Honest 5-way kernel verdict (zero silent degradation).
-#[derive(Clone, Eq, PartialEq, Debug)]
-pub enum KernelVerdict<const D: usize> {
+/// Honest 5-way kernel verdict (zero silent degradation; faithfully echoes `assumptions`).
+#[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
+pub enum KernelVerdict {
     /// Initial belief is already a subset of `Goal` (cost 0).
-    SafeDirect,
-    /// Exact minimax winning strategy within `residual_caps` and `max_steps`.
+    SafeDirect { assumptions: Vec<AssumptionRef> },
+    /// Exact minimax winning DAG policy within `residual_caps` and `max_steps`.
     SafeWithPlan {
         worst_primary_cost: u64,
-        plan: StrategyNode,
+        policy: Policy,
+        assumptions: Vec<AssumptionRef>,
     },
-    /// A winning strategy exists respecting secondary caps `cap[1..]`, but its exact
+    /// A winning policy exists respecting secondary caps `cap[1..]`, but its exact
     /// minimum worst-case primary cost exceeds `cap[0]`.
     OverBudget {
         min_required_primary_cost: u64,
         cap: u64,
+        assumptions: Vec<AssumptionRef>,
     },
-    /// No winning strategy exists within `max_steps` and secondary caps.
+    /// No winning policy exists within `max_steps`, secondary caps, and F11 constraints.
     Unsolvable {
         reason: UnsolvableReason,
         witness_states: Vec<StateId>,
+        assumptions: Vec<AssumptionRef>,
     },
     /// Deterministic DP state expansion budget exhausted (fail closed).
-    SolverBudgetExceeded { expanded: usize, limit: usize },
+    SolverBudgetExceeded {
+        expanded: usize,
+        limit: usize,
+        assumptions: Vec<AssumptionRef>,
+    },
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -389,6 +540,7 @@ pub enum ModelError {
     ZeroDimension,
     ZeroStates,
     TooManyStates(usize),
+    HorizonExceedsLimit { horizon: u16, limit: u16 },
     StateLabelsLenMismatch { expected: usize, got: usize },
     StateOutOfBounds { context: String, state: StateId, num_states: usize },
     StateSetHighBitsOutOfBounds { context: String, num_states: usize },
@@ -396,11 +548,8 @@ pub enum ModelError {
     DuplicateEffectId(EffectId),
     TransitionsLenMismatch { effect_id: EffectId, expected: usize, got: usize },
     PartialSupport { effect_id: EffectId, state: StateId },
-    NotObsDetermined,
-    LegalActionsLenMismatch { expected: usize, got: usize },
-    WeightsLenMismatch { expected: usize, got: usize },
+    HandoffRequiresF11Solver { effect_id: EffectId, boundary: BoundaryId },
     ArithmeticOverflow(String),
-    NonDeterministicQueryInExpectedPass { query_id: String },
 }
 
 impl fmt::Display for ModelError {
@@ -412,7 +561,7 @@ impl fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 impl<const D: usize> KernelModel<D> {
-    /// Strict model validator enforcing ALL M8.5 input contracts (fixes B7 & B8!).
+    /// Strict model validator enforcing ALL M8.5/M9 input contracts (fixes B7, B8, stack safety).
     pub fn validate(&self) -> Result<(), ModelError> {
         if D == 0 {
             return Err(ModelError::ZeroDimension);
@@ -478,6 +627,12 @@ impl<const D: usize> KernelModel<D> {
 
     pub fn validate_with_objective(&self, obj: &Objective<D>) -> Result<(), ModelError> {
         self.validate()?;
+        if obj.max_steps > MAX_SAFE_HORIZON {
+            return Err(ModelError::HorizonExceedsLimit {
+                horizon: obj.max_steps,
+                limit: MAX_SAFE_HORIZON,
+            });
+        }
         if obj.initial_belief.is_empty() {
             return Err(ModelError::EmptyInitialBelief);
         }
@@ -490,13 +645,76 @@ impl<const D: usize> KernelModel<D> {
         Ok(())
     }
 
-    /// True iff EVERY effect in this model has observation-determined residuals `r = r(eff, obs)`.
-    /// Computed strictly from transitions (never relies on an unverified caller flag!).
+    pub fn has_handoff_boundaries(&self) -> bool {
+        self.effects.iter().any(|e| e.handoff_boundary.is_some())
+    }
+
     pub fn is_obs_determined(&self) -> bool {
         self.effects.iter().all(GuardedEffect::is_obs_determined)
     }
 
     pub fn effect_by_id(&self, id: EffectId) -> Option<&GuardedEffect<D>> {
         self.effects.iter().find(|e| e.id == id)
+    }
+
+    /// Canonical deterministic byte encoding of the semantic model (independent of effect/edge ordering,
+    /// diagnostic labels excluded so pure renames don't alter semantic identity while assumptions are bound).
+    pub fn canonical_semantic_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"MNEME-KERNEL-V2\0");
+        buf.extend_from_slice(&(D as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.num_states as u32).to_le_bytes());
+
+        let goal_states = self.goal.iter();
+        buf.extend_from_slice(&(goal_states.len() as u32).to_le_bytes());
+        for s in goal_states {
+            buf.extend_from_slice(&s.0.to_le_bytes());
+        }
+
+        let mut effects_sorted: Vec<&GuardedEffect<D>> = self.effects.iter().collect();
+        effects_sorted.sort_by_key(|e| e.id);
+        buf.extend_from_slice(&(effects_sorted.len() as u32).to_le_bytes());
+        for eff in effects_sorted {
+            buf.extend_from_slice(&eff.id.0.to_le_bytes());
+            match eff.handoff_boundary {
+                None => buf.push(0),
+                Some(b) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&b.0.to_le_bytes());
+                }
+            }
+            let pre_states = eff.pre.iter();
+            buf.extend_from_slice(&(pre_states.len() as u32).to_le_bytes());
+            for s in pre_states {
+                buf.extend_from_slice(&s.0.to_le_bytes());
+                let mut edges = eff.transitions[s.0 as usize].clone();
+                edges.sort();
+                edges.dedup();
+                buf.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+                for (obs, res, ns) in edges {
+                    buf.extend_from_slice(&obs.0.to_le_bytes());
+                    for &v in &res.0 {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    buf.extend_from_slice(&ns.0.to_le_bytes());
+                }
+            }
+        }
+
+        let mut assumptions_sorted = self.assumptions.clone();
+        assumptions_sorted.sort();
+        buf.extend_from_slice(&(assumptions_sorted.len() as u32).to_le_bytes());
+        for a in assumptions_sorted {
+            buf.extend_from_slice(&(a.id.len() as u32).to_le_bytes());
+            buf.extend_from_slice(a.id.as_bytes());
+            buf.extend_from_slice(&(a.description.len() as u32).to_le_bytes());
+            buf.extend_from_slice(a.description.as_bytes());
+        }
+        buf
+    }
+
+    /// Cryptographic SHA-256 semantic digest of this model (F13 zero-trust binding).
+    pub fn digest(&self) -> ModelDigest {
+        ModelDigest(sha256(&self.canonical_semantic_bytes()))
     }
 }

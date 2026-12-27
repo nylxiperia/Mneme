@@ -1,0 +1,62 @@
+# 40-line Mneme Contract: Legacy API Retirement + Minimum Sufficient Handoff
+name = "api-v1-deprecation"
+description = "Prove whether retiring legacy v1.inspect breaks in-flight migration recovery, and synthesize the cheapest sufficient handoff."
+states = ["applied_pre", "inflight_pre", "applied_post", "inflight_post", "goal"]
+initial = ["applied_pre", "inflight_pre"]
+goal = ["goal"]
+residual_names = ["api_calls", "rollback_fee"]
+residual_caps = [6, 1]
+max_steps = 4
+
+[[assumptions]]
+id = "A1"
+description = "Applied migrations are terminal; inflight migrations require idempotent convergence."
+
+[[effects]]
+name = "v1_handoff_to_v2"
+handoff_boundary = "retire_v1"
+pre = ["applied_pre", "inflight_pre"]
+transitions = [
+  { from = "applied_pre", obs = "redacted", cost = [1, 0], to = "applied_post" },
+  { from = "inflight_pre", obs = "redacted", cost = [1, 0], to = "inflight_post" },
+]
+
+[[effects]]
+name = "v2_close_applied"
+pre = ["applied_post"]
+transitions = [
+  { from = "applied_post", obs = "closed", cost = [1, 0], to = "goal" },
+]
+
+[[effects]]
+name = "v2_abort_inflight"
+pre = ["inflight_post"]
+transitions = [
+  { from = "inflight_post", obs = "aborted", cost = [1, 1], to = "goal" },
+]
+
+[[effects]]
+name = "v1_inspect_retained"
+optional = true
+pre = ["applied_post", "inflight_post"]
+transitions = [
+  { from = "applied_post", obs = "is_applied", cost = [2, 0], to = "applied_post" },
+  { from = "inflight_post", obs = "is_inflight", cost = [2, 0], to = "inflight_post" },
+]
+
+[[catalog]]
+id = "transfer_terminal_receipt"
+cost = 1
+description = "1-bit verified terminal status receipt across handoff"
+split_handoff = { effect = "v1_handoff_to_v2", from = "inflight_pre", new_obs = "inflight_receipt" }
+
+[[catalog]]
+id = "retain_v1_inspect"
+cost = 5
+description = "Keep legacy v1.inspect endpoint alive during deprecation window"
+enable_effect = "v1_inspect_retained"
+
+[[catalog]]
+id = "transfer_debug_trace_id"
+cost = 2
+description = "Irrelevant trace header (does not separate applied vs inflight)"
