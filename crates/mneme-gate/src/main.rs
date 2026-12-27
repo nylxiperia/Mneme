@@ -384,10 +384,11 @@ fn cmd_gate(spec: &ContractSpec, crash_cuts: bool, json_mode: bool) -> ExitCode 
             println!("{:<32} {status}", r.label);
         }
     }
-    if any_safe {
-        ExitCode::from(0)
-    } else if any_budget {
+    // P1-10: Budget exhaustion takes strict fail-closed precedence over partial Safe hits!
+    if any_budget {
         ExitCode::from(3)
+    } else if any_safe {
+        ExitCode::from(0)
     } else {
         ExitCode::from(2)
     }

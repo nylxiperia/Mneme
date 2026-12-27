@@ -1,6 +1,6 @@
 # Mneme
 
-**40-Line Recoverability Contracts · CI Auditor & High-Risk Gatekeeper · Pure Epistemic Microkernel · Lean 4 Certified Verifier**
+**40-Line Recoverability Contracts · CI Auditor & High-Risk Gatekeeper · Pure Epistemic Microkernel · Lean 4 Certified Spec & Reference Verifier**
 
 > **Core Question**: *Before you deprecate an API, drop IAM privileges, run a DB cutover script, or let an autonomous Agent take an irreversible step — can you mathematically prove that guaranteed bounded recovery still survives, and compute the smallest piece of evidence or authority that must be kept?*
 

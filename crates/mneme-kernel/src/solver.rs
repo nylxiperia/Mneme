@@ -773,6 +773,40 @@ pub fn solve_handoff_exact<const D: usize>(
         });
     }
 
+    // P0-3 monotonicity: also evaluate pure non-handoff strategies over full `objective.max_steps`
+    // so enabling an optional handoff effect can NEVER shrink the existing non-handoff strategy space!
+    let mut best_win: Option<(u64, Policy)> = None;
+    let mut best_over: Option<u64> = None;
+    let mut any_budget_hit = false;
+
+    {
+        let init_env = ResidualEnvelope::from_initial_belief(&objective.initial_belief.iter());
+        let mut arena = PolicyArena::new();
+        let mut memo: HashMap<ResidualEnvelope<D>, EnvMemo> = HashMap::new();
+        let mut expanded = 0usize;
+        match solve_envelope_inner(
+            model,
+            &init_env,
+            &objective.residual_caps,
+            objective.max_steps,
+            false,
+            &mut arena,
+            &mut memo,
+            &mut expanded,
+            objective.max_expanded_states,
+        ) {
+            Err(_) => any_budget_hit = true,
+            Ok(EnvMemo::Unsolvable) => {}
+            Ok(EnvMemo::Solved { worst_c0, node }) => {
+                if worst_c0 <= objective.residual_caps.0[0] {
+                    best_win = Some((worst_c0, arena.compact(node, &BTreeMap::new())));
+                } else {
+                    best_over = Some(worst_c0);
+                }
+            }
+        }
+    }
+
     let sender_limit = cfg.max_sender_steps.min(objective.max_steps);
     let mut candidates: Vec<Policy> = Vec::new();
     let mut truncated = false;
@@ -785,10 +819,6 @@ pub fn solve_handoff_exact<const D: usize>(
         &mut candidates,
         &mut truncated,
     );
-
-    let mut best_win: Option<(u64, Policy)> = None;
-    let mut best_over: Option<u64> = None;
-    let mut any_budget_hit = false;
 
     for cand in &candidates {
         match solve_handoff_fixed_sender(model, objective, cand)? {
@@ -862,21 +892,41 @@ fn enumerate_sender_policies<const D: usize>(
     out: &mut Vec<Policy>,
     truncated: &mut bool,
 ) {
+    // Bound recursive work even when subtrees yield zero policies (fixes Regression #2).
+    let max_work = max_policies.saturating_mul(64).max(1024);
+    let mut work: usize = 0;
+
+    fn try_push(results: &mut Vec<Policy>, pol: Policy, max_policies: usize, truncated: &mut bool) -> bool {
+        // Fixes Regression #1: set truncated ONLY when an extra candidate would EXCEED max_policies!
+        if results.len() >= max_policies {
+            *truncated = true;
+            return false;
+        }
+        results.push(pol);
+        true
+    }
+
     fn generate_sender_trees<const D: usize>(
         model: &KernelModel<D>,
         belief: &crate::model::StateSet,
         rem_steps: u16,
         max_policies: usize,
+        work: &mut usize,
+        max_work: usize,
         truncated: &mut bool,
     ) -> Vec<Policy> {
-        let mut results: Vec<Policy> = Vec::new();
-        if belief.is_subset_of(&model.goal) {
-            results.push(Policy::done());
+        *work += 1;
+        if *work > max_work {
+            *truncated = true;
+            return Vec::new();
         }
-        if rem_steps == 0 || results.len() >= max_policies {
-            if results.len() >= max_policies {
-                *truncated = true;
-            }
+        let mut results: Vec<Policy> = Vec::new();
+        if belief.is_subset_of(&model.goal)
+            && !try_push(&mut results, Policy::done(), max_policies, truncated)
+        {
+            return results;
+        }
+        if rem_steps == 0 {
             return results;
         }
 
@@ -886,16 +936,19 @@ fn enumerate_sender_policies<const D: usize>(
                 continue;
             }
             if let Some(boundary) = eff.handoff_boundary {
-                results.push(Policy {
-                    root: NodeId(0),
-                    nodes: vec![PolicyNode::Handoff {
-                        effect_id: eff.id,
-                        boundary,
-                    }],
-                    receiver_roots: BTreeMap::new(),
-                });
-                if results.len() >= max_policies {
-                    *truncated = true;
+                if !try_push(
+                    &mut results,
+                    Policy {
+                        root: NodeId(0),
+                        nodes: vec![PolicyNode::Handoff {
+                            effect_id: eff.id,
+                            boundary,
+                        }],
+                        receiver_roots: BTreeMap::new(),
+                    },
+                    max_policies,
+                    truncated,
+                ) {
                     return results;
                 }
                 continue;
@@ -916,13 +969,24 @@ fn enumerate_sender_policies<const D: usize>(
             }
             // Note (P0-1): Do NOT prune single-observation belief-preserving transitions here!
             // Hidden-cost permutations (like F5 free swap) preserve the physical belief set while
-            // strictly lowering minimax cost. Horizon `rem_steps` already bounds sender depth.
+            // strictly lowering minimax cost. Horizon `rem_steps` and `max_work` bound exploration.
 
             let mut obs_choices: Vec<(ObsId, Vec<Policy>)> = Vec::with_capacity(by_obs.len());
             let mut all_nonempty = true;
             for (obs, mut next_b) in by_obs {
                 next_b.normalize();
-                let sub = generate_sender_trees(model, &next_b, rem_steps - 1, max_policies, truncated);
+                let sub = generate_sender_trees(
+                    model,
+                    &next_b,
+                    rem_steps - 1,
+                    max_policies,
+                    work,
+                    max_work,
+                    truncated,
+                );
+                if *truncated {
+                    return results;
+                }
                 if sub.is_empty() {
                     all_nonempty = false;
                     break;
@@ -933,23 +997,24 @@ fn enumerate_sender_policies<const D: usize>(
                 continue;
             }
 
-            // Cartesian product over observation sub-policies, capped by `max_policies`.
+            // Cartesian product over observation sub-policies, capped strictly at `max_policies`.
+            let remaining_cap = max_policies.saturating_sub(results.len());
             let mut combos: Vec<Vec<(ObsId, Policy)>> = vec![Vec::new()];
             for (obs, sub_list) in obs_choices {
                 let mut next_combos = Vec::new();
                 'outer: for base in &combos {
                     for sub in &sub_list {
-                        let mut c = base.clone();
-                        c.push((obs, sub.clone()));
-                        next_combos.push(c);
-                        if results.len() + next_combos.len() >= max_policies {
+                        if next_combos.len() >= remaining_cap {
                             *truncated = true;
                             break 'outer;
                         }
+                        let mut c = base.clone();
+                        c.push((obs, sub.clone()));
+                        next_combos.push(c);
                     }
                 }
                 combos = next_combos;
-                if combos.is_empty() {
+                if combos.is_empty() || *truncated {
                     break;
                 }
             }
@@ -989,13 +1054,16 @@ fn enumerate_sender_policies<const D: usize>(
                     effect_id: eff.id,
                     branches,
                 });
-                results.push(Policy {
-                    root,
-                    nodes,
-                    receiver_roots: BTreeMap::new(),
-                });
-                if results.len() >= max_policies {
-                    *truncated = true;
+                if !try_push(
+                    &mut results,
+                    Policy {
+                        root,
+                        nodes,
+                        receiver_roots: BTreeMap::new(),
+                    },
+                    max_policies,
+                    truncated,
+                ) {
                     return results;
                 }
             }
@@ -1003,7 +1071,15 @@ fn enumerate_sender_policies<const D: usize>(
         results
     }
 
-    let generated = generate_sender_trees(model, belief, rem_steps, max_policies, truncated);
+    let generated = generate_sender_trees(
+        model,
+        belief,
+        rem_steps,
+        max_policies,
+        &mut work,
+        max_work,
+        truncated,
+    );
     out.extend(generated);
 }
 

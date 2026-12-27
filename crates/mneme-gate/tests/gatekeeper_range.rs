@@ -216,6 +216,24 @@ fn regression_codex_v03_p0_3_monotone_splits_and_p1_13_post_crash_lookup() {
         "P0-3: monotone refinement MUST preserve feasibility when both splits are enabled, got {v:?}"
     );
 
+    // P0-3 Recheck (Codex's 3-state same-tag counterexample):
+    // Item 0 splits `a_pre` with tag `"tag"`, Item 1 splits `b_pre` with the SAME tag `"tag"`, `c_pre` unsplit.
+    // Enabling BOTH Item 0 and Item 1 MUST keep `a_pre`, `b_pre`, `c_pre` pairwise distinct!
+    let mut spec3 = load_contract("large-retire-20cap.toml");
+    spec3.catalog[0].split_handoff.as_mut().expect("split0").new_obs = "tag".into();
+    spec3.catalog[1].split_handoff.as_mut().expect("split1").new_obs = "tag".into();
+    let mut sel3 = vec![false; spec3.catalog.len()];
+    sel3[0] = true;
+    sel3[1] = true;
+    let c3 = spec3.compile(false, Some(&sel3)).expect("compile same-tag");
+    assert!(
+        matches!(
+            solve_handoff_exact(&c3.model, &c3.objective, HandoffSearchConfig::default()).expect("solve same-tag"),
+            KernelVerdict::SafeWithPlan { .. }
+        ),
+        "P0-3: identical tag strings on two distinct catalog items MUST remain strictly distinct!"
+    );
+
     // P1-13: `@post_crash` states MUST have reverse mappings in `state_to_id`!
     let db = load_contract("db-primary-cutover.toml");
     let db_cc = db.compile(true, None).expect("compile cc");

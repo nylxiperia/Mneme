@@ -170,7 +170,8 @@ def mergeEdges {D : Nat} (childReq : Nat → Nat → Option (Nat × RVec D))
       some (Nat.max (st + 1) rst, RVec.max (RVec.add dr res) rres)
     | _, _ => none
 
-/-- Fuel-indexed executable N3 backward requirement verifier (1:1 mirror of `verify_policy_n3`).
+/-- Fuel-indexed executable N3 backward reference recurrence over unbounded `Nat`
+    (mathematical specification corresponding to `verify_policy_n3`).
     For an acyclic DAG of depth `< fuel`, computes the exact worst-case future `(steps, residuals)`
     required from `(u, s)` or returns `none` on any guard, branch, F11, or goal failure. -/
 def n3Req {D : Nat} : Nat → Model D → Policy → Nat → Nat → Option (Nat × RVec D)
@@ -460,7 +461,7 @@ theorem f11_safe_execution_uniformity {D : Nat} (M : Model D) (pol : Policy)
 
 /-- Repaired Set-Based Paired-Signature Bisimulation (`B1 / F3`, matching Rust's `BTreeSet` quotient!):
     Preserves `goal`, `pre`, `handoffBoundary`, and the exact SET of `(obs, dr, π ns)` triples
-    regardless of transition list order or duplicates! -/
+    on every enabled state `e1.pre s = true` (off-guard transitions are irrelevant, matching Rust!). -/
 structure IsPairedBisim {D : Nat} (M1 M2 : Model D) (π : Nat → Nat) : Prop where
   goal_eq : ∀ s, M1.goal s = M2.goal (π s)
   eff_none : ∀ eid, M1.effects eid = none ↔ M2.effects eid = none
@@ -468,7 +469,7 @@ structure IsPairedBisim {D : Nat} (M1 M2 : Model D) (π : Nat → Nat) : Prop wh
     M1.effects eid = some e1 → M2.effects eid = some e2 →
       e1.handoffBoundary = e2.handoffBoundary ∧
       (∀ s, e1.pre s = e2.pre (π s)) ∧
-      (∀ s obs dr ns',
+      (∀ s, e1.pre s = true → ∀ obs dr ns',
         (∃ ns, (obs, dr, ns) ∈ e1.transitions s ∧ π ns = ns') ↔ (obs, dr, ns') ∈ e2.transitions (π s))
 
 private theorem mergeEdges_isSome_iff {D : Nat}
@@ -650,19 +651,23 @@ theorem paired_bisim_preserves_n3 {D : Nat} (fuel : Nat) (M1 M2 : Model D) (π :
           | some e2 =>
             dsimp only
             obtain ⟨hb, hpre, hset⟩ := hbisim.eff_some effId e1 e2 he1 he2
-            have hempty := isEmpty_eq_of_set_equiv (hset s)
-            rw [← hb, ← hpre s, hempty]
+            rw [← hb, ← hpre s]
             cases e1.handoffBoundary with
             | some _ => rfl
             | none =>
               dsimp only
-              split
-              · apply mergeEdges_set_equiv _ _ π _ _ _ (hset s)
-                intro obs ns
-                cases branches obs with
-                | none => rfl
-                | some child => exact ih child ns
-              · rfl
+              cases hpre1 : e1.pre s with
+              | false => simp
+              | true =>
+                have hempty := isEmpty_eq_of_set_equiv (hset s hpre1)
+                rw [hempty]
+                split
+                · apply mergeEdges_set_equiv _ _ π _ _ _ (hset s hpre1)
+                  intro obs ns
+                  cases branches obs with
+                  | none => rfl
+                  | some child => exact ih child ns
+                · rfl
       | handoff effId b =>
         dsimp only
         cases he1 : M1.effects effId with
@@ -678,14 +683,18 @@ theorem paired_bisim_preserves_n3 {D : Nat} (fuel : Nat) (M1 M2 : Model D) (π :
           | some e2 =>
             dsimp only
             obtain ⟨hb, hpre, hset⟩ := hbisim.eff_some effId e1 e2 he1 he2
-            have hempty := isEmpty_eq_of_set_equiv (hset s)
-            rw [← hb, ← hpre s, hempty]
-            split
-            · apply mergeEdges_set_equiv _ _ π _ _ _ (hset s)
-              intro obs ns
-              cases pol.receiverRoots b obs with
-              | none => rfl
-              | some rr => exact ih rr ns
-            · rfl
+            rw [← hb, ← hpre s]
+            cases hpre1 : e1.pre s with
+            | false => simp
+            | true =>
+              have hempty := isEmpty_eq_of_set_equiv (hset s hpre1)
+              rw [hempty]
+              split
+              · apply mergeEdges_set_equiv _ _ π _ _ _ (hset s hpre1)
+                intro obs ns
+                cases pol.receiverRoots b obs with
+                | none => rfl
+                | some rr => exact ih rr ns
+              · rfl
 
 end MnemeVerify

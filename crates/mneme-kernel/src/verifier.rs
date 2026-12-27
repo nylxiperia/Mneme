@@ -157,13 +157,21 @@ pub fn verify_policy_n3<const D: usize>(
         });
     }
 
-    // Iterative DFS for acyclicity, structural F11 checking, and topological postorder!
-    // color: 0 = unvisited, 1 = visiting (on stack), 2 = finished
-    let mut color = vec![0u8; n_nodes];
-    let mut postorder: Vec<NodeId> = Vec::new();
-    let mut stack: Vec<(NodeId, bool)> = vec![(policy.root, false)];
+    // P1-9: Iterative DFS strictly over reachable `(NodeId, StateId)` product pairs starting from
+    // `{(policy.root, s) : s ∈ objective.initial_belief}`!
+    // Guarantees exact reachability & acyclicity consistency with both concrete pathwise execution
+    // and Lean's `n3Req`, while running in strictly linear time `O(|reachable product edges| · D)`!
+    let mut color: BTreeMap<(NodeId, StateId), u8> = BTreeMap::new();
+    let mut postorder: Vec<(NodeId, StateId)> = Vec::new();
+    let mut visited_nodes: std::collections::BTreeSet<NodeId> = std::collections::BTreeSet::new();
+    let mut stack: Vec<((NodeId, StateId), bool)> = objective
+        .initial_belief
+        .iter()
+        .into_iter()
+        .map(|s| ((policy.root, s), false))
+        .collect();
 
-    while let Some((u, expanded)) = stack.pop() {
+    while let Some(((u, s), expanded)) = stack.pop() {
         let ui = u.0 as usize;
         if ui >= n_nodes {
             return Err(VerifyError::NodeOutOfBounds {
@@ -172,18 +180,18 @@ pub fn verify_policy_n3<const D: usize>(
             });
         }
         if expanded {
-            color[ui] = 2;
-            postorder.push(u);
+            color.insert((u, s), 2);
+            postorder.push((u, s));
             continue;
         }
-        if color[ui] == 2 {
-            continue;
+        match color.get(&(u, s)).copied().unwrap_or(0) {
+            2 => continue,
+            1 => return Err(VerifyError::CycleInPolicyDag { node: u }),
+            _ => {}
         }
-        if color[ui] == 1 {
-            return Err(VerifyError::CycleInPolicyDag { node: u });
-        }
-        color[ui] = 1;
-        stack.push((u, true));
+        color.insert((u, s), 1);
+        visited_nodes.insert(u);
+        stack.push(((u, s), true));
 
         match &policy.nodes[ui] {
             PolicyNode::Done => {}
@@ -196,26 +204,36 @@ pub fn verify_policy_n3<const D: usize>(
                     .ok_or(VerifyError::UnknownEffect {
                         effect_id: *effect_id,
                     })?;
-                if let Some(boundary) = model.effects[eidx].handoff_boundary {
+                let eff = &model.effects[eidx];
+                if let Some(boundary) = eff.handoff_boundary {
                     return Err(VerifyError::HandoffEffectMustUseHandoffNode {
                         node: u,
                         effect_id: *effect_id,
                         boundary,
                     });
                 }
-                // P1-9: Follow only observations emitted on `eff.pre` so dead unreachable branches
-                // do not create spurious N3 vs Pathwise disagreements.
-                let eff = &model.effects[eidx];
-                let mut emitted_obs = std::collections::BTreeSet::new();
-                for s in eff.pre.iter() {
-                    for &(obs, _, _) in &eff.transitions[s.0 as usize] {
-                        emitted_obs.insert(obs);
-                    }
+                if !eff.pre.contains(s) {
+                    return Err(VerifyError::GuardViolated {
+                        state: s,
+                        effect_id: *effect_id,
+                    });
                 }
-                for obs in emitted_obs {
-                    let Some(&child) = branches.get(&obs) else {
-                        continue;
-                    };
+                let edges = &eff.transitions[s.0 as usize];
+                if edges.is_empty() {
+                    return Err(VerifyError::MissingOutgoingEdges {
+                        state: s,
+                        effect_id: *effect_id,
+                    });
+                }
+                for &(obs, _, ns) in edges {
+                    let &child =
+                        branches
+                            .get(&obs)
+                            .ok_or(VerifyError::MissingObservationBranch {
+                                state: s,
+                                effect_id: *effect_id,
+                                obs,
+                            })?;
                     let ci = child.0 as usize;
                     if ci >= n_nodes {
                         return Err(VerifyError::NodeOutOfBounds {
@@ -223,11 +241,10 @@ pub fn verify_policy_n3<const D: usize>(
                             len: n_nodes,
                         });
                     }
-                    if color[ci] == 1 {
-                        return Err(VerifyError::CycleInPolicyDag { node: child });
-                    }
-                    if color[ci] == 0 {
-                        stack.push((child, false));
+                    match color.get(&(child, ns)).copied().unwrap_or(0) {
+                        1 => return Err(VerifyError::CycleInPolicyDag { node: child }),
+                        0 => stack.push(((child, ns), false)),
+                        _ => {}
                     }
                 }
             }
@@ -249,16 +266,28 @@ pub fn verify_policy_n3<const D: usize>(
                         actual: eff.handoff_boundary,
                     });
                 }
-                let mut emitted_views = std::collections::BTreeSet::new();
-                for s in eff.pre.iter() {
-                    for &(obs, _, _) in &eff.transitions[s.0 as usize] {
-                        emitted_views.insert(ViewId(obs.0));
-                    }
+                if !eff.pre.contains(s) {
+                    return Err(VerifyError::GuardViolated {
+                        state: s,
+                        effect_id: *effect_id,
+                    });
                 }
-                for view in emitted_views {
-                    let Some(&child) = policy.receiver_roots.get(&(*boundary, view)) else {
-                        continue;
-                    };
+                let edges = &eff.transitions[s.0 as usize];
+                if edges.is_empty() {
+                    return Err(VerifyError::MissingOutgoingEdges {
+                        state: s,
+                        effect_id: *effect_id,
+                    });
+                }
+                for &(obs, _, ns) in edges {
+                    let view = ViewId(obs.0);
+                    let &child = policy
+                        .receiver_roots
+                        .get(&(*boundary, view))
+                        .ok_or(VerifyError::MissingReceiverRoot {
+                            boundary: *boundary,
+                            view,
+                        })?;
                     let ci = child.0 as usize;
                     if ci >= n_nodes {
                         return Err(VerifyError::NodeOutOfBounds {
@@ -266,119 +295,113 @@ pub fn verify_policy_n3<const D: usize>(
                             len: n_nodes,
                         });
                     }
-                    if color[ci] == 1 {
-                        return Err(VerifyError::CycleInPolicyDag { node: child });
-                    }
-                    if color[ci] == 0 {
-                        stack.push((child, false));
+                    match color.get(&(child, ns)).copied().unwrap_or(0) {
+                        1 => return Err(VerifyError::CycleInPolicyDag { node: child }),
+                        0 => stack.push(((child, ns), false)),
+                        _ => {}
                     }
                 }
             }
         }
     }
 
-    // Bottom-up N3 Max-Plus backward DP: F[node][state] = Option<StateRequirement<D>>
-    let mut table: Vec<Vec<Option<StateRequirement<D>>>> =
-        vec![vec![None; model.num_states]; n_nodes];
+    // Bottom-up N3 Max-Plus backward DP strictly over reachable `(node, state)` pairs:
+    let mut table: BTreeMap<(NodeId, StateId), StateRequirement<D>> = BTreeMap::new();
 
-    for &u in &postorder {
+    for &(u, s) in &postorder {
         let ui = u.0 as usize;
         match &policy.nodes[ui] {
             PolicyNode::Done => {
-                for s in model.goal.iter() {
-                    table[ui][s.0 as usize] = Some(StateRequirement {
+                if !model.goal.contains(s) {
+                    return Err(VerifyError::LeafNotInGoal { state: s });
+                }
+                table.insert(
+                    (u, s),
+                    StateRequirement {
                         steps_needed: 0,
                         residuals_needed: ResidualVec::zero(),
-                    });
-                }
+                    },
+                );
             }
             PolicyNode::Effect {
                 effect_id,
                 branches,
             } => {
                 let eff = &model.effects[eff_map[effect_id]];
-                for s in eff.pre.iter() {
-                    let edges = &eff.transitions[s.0 as usize];
-                    if edges.is_empty() {
-                        continue;
-                    }
-                    let mut worst_steps: u16 = 0;
-                    let mut worst_res = ResidualVec::zero();
-                    let mut ok = true;
-                    for &(obs, dr, ns) in edges {
-                        let Some(&child) = branches.get(&obs) else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(child_req) = table[child.0 as usize][ns.0 as usize] else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(steps_cand) = child_req.steps_needed.checked_add(1) else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(res_cand) = dr.checked_add(child_req.residuals_needed) else {
-                            ok = false;
-                            break;
-                        };
-                        worst_steps = worst_steps.max(steps_cand);
-                        worst_res = worst_res.max_componentwise(res_cand);
-                    }
-                    if ok {
-                        table[ui][s.0 as usize] = Some(StateRequirement {
-                            steps_needed: worst_steps,
-                            residuals_needed: worst_res,
-                        });
-                    }
+                let mut worst_steps: u16 = 0;
+                let mut worst_res = ResidualVec::zero();
+                for &(obs, dr, ns) in &eff.transitions[s.0 as usize] {
+                    let child = branches[&obs];
+                    let child_req = table[&(child, ns)];
+                    let steps_cand =
+                        child_req
+                            .steps_needed
+                            .checked_add(1)
+                            .ok_or(VerifyError::StepHorizonExceeded {
+                                state: s,
+                                required_steps: u32::from(u16::MAX) + 1,
+                                max_steps: objective.max_steps,
+                            })?;
+                    let res_cand = dr.checked_add(child_req.residuals_needed).ok_or(
+                        VerifyError::ResidualOverflow {
+                            state: s,
+                            effect_id: *effect_id,
+                        },
+                    )?;
+                    worst_steps = worst_steps.max(steps_cand);
+                    worst_res = worst_res.max_componentwise(res_cand);
                 }
+                table.insert(
+                    (u, s),
+                    StateRequirement {
+                        steps_needed: worst_steps,
+                        residuals_needed: worst_res,
+                    },
+                );
             }
             PolicyNode::Handoff {
                 effect_id,
                 boundary,
             } => {
                 let eff = &model.effects[eff_map[effect_id]];
-                for s in eff.pre.iter() {
-                    let edges = &eff.transitions[s.0 as usize];
-                    if edges.is_empty() {
-                        continue;
-                    }
-                    let mut worst_steps: u16 = 0;
-                    let mut worst_res = ResidualVec::zero();
-                    let mut ok = true;
-                    for &(obs, dr, ns) in edges {
-                        let view = ViewId(obs.0);
-                        let Some(&child) = policy.receiver_roots.get(&(*boundary, view)) else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(child_req) = table[child.0 as usize][ns.0 as usize] else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(steps_cand) = child_req.steps_needed.checked_add(1) else {
-                            ok = false;
-                            break;
-                        };
-                        let Some(res_cand) = dr.checked_add(child_req.residuals_needed) else {
-                            ok = false;
-                            break;
-                        };
-                        worst_steps = worst_steps.max(steps_cand);
-                        worst_res = worst_res.max_componentwise(res_cand);
-                    }
-                    if ok {
-                        table[ui][s.0 as usize] = Some(StateRequirement {
-                            steps_needed: worst_steps,
-                            residuals_needed: worst_res,
-                        });
-                    }
+                let mut worst_steps: u16 = 0;
+                let mut worst_res = ResidualVec::zero();
+                for &(obs, dr, ns) in &eff.transitions[s.0 as usize] {
+                    let child = policy.receiver_roots[&(*boundary, ViewId(obs.0))];
+                    let child_req = table[&(child, ns)];
+                    let steps_cand =
+                        child_req
+                            .steps_needed
+                            .checked_add(1)
+                            .ok_or(VerifyError::StepHorizonExceeded {
+                                state: s,
+                                required_steps: u32::from(u16::MAX) + 1,
+                                max_steps: objective.max_steps,
+                            })?;
+                    let res_cand = dr.checked_add(child_req.residuals_needed).ok_or(
+                        VerifyError::ResidualOverflow {
+                            state: s,
+                            effect_id: *effect_id,
+                        },
+                    )?;
+                    worst_steps = worst_steps.max(steps_cand);
+                    worst_res = worst_res.max_componentwise(res_cand);
                 }
+                table.insert(
+                    (u, s),
+                    StateRequirement {
+                        steps_needed: worst_steps,
+                        residuals_needed: worst_res,
+                    },
+                );
             }
         }
     }
 
-    let root_reqs = table[policy.root.0 as usize].clone();
+    let mut root_reqs = vec![None; model.num_states];
+    for s in objective.initial_belief.iter() {
+        root_reqs[s.0 as usize] = table.get(&(policy.root, s)).copied();
+    }
     let incoming: Vec<(StateId, u16, ResidualVec<D>)> = objective
         .initial_belief
         .iter()
@@ -390,7 +413,7 @@ pub fn verify_policy_n3<const D: usize>(
         worst_primary_cost: 0,
         max_residuals: ResidualVec::zero(),
         max_steps_used: 0,
-        nodes_verified: postorder.len(),
+        nodes_verified: visited_nodes.len(),
         root_requirements: root_reqs,
     };
 
@@ -410,7 +433,7 @@ pub fn verify_policy_n3<const D: usize>(
         worst_primary_cost: worst_c0,
         max_residuals: max_res,
         max_steps_used,
-        nodes_verified: postorder.len(),
+        nodes_verified: visited_nodes.len(),
         root_requirements: cert.root_requirements,
     })
 }

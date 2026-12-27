@@ -176,17 +176,22 @@ impl ContractSpec {
             });
         }
 
-        let mut state_to_id = BTreeMap::new();
+        // Separate base-state lookup table for source contract references (fixes Regression #3:
+        // generated `@post_crash` names NEVER enter the source-contract namespace!).
+        let mut base_state_to_id = BTreeMap::new();
         for (i, name) in self.states.iter().enumerate() {
             let sid = u16::try_from(i)
                 .map_err(|_| ContractError::IndexOverflow("state index exceeds u16::MAX".into()))?;
-            if state_to_id.insert(name.clone(), StateId(sid)).is_some() {
+            if base_state_to_id.insert(name.clone(), StateId(sid)).is_some() {
                 return Err(ContractError::DuplicateState(name.clone()));
             }
         }
-        // Determine active catalog modifications (P0-3: monotone refinement-only split tags!)
+        // Determine active catalog modifications (P0-3: injective, item-indexed monotone refinement!)
+        // Storing `(catalog_idx, split.new_obs)` keyed by `(effect, from)` guarantees two different
+        // catalog items can NEVER merge previously separated source states!
         let mut enabled_optional_effects: BTreeSet<String> = BTreeSet::new();
-        let mut handoff_splits: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        let mut handoff_splits: BTreeMap<(String, String), BTreeSet<(usize, String)>> =
+            BTreeMap::new();
         if let Some(sel) = catalog_selection {
             for (idx, &active) in sel.iter().enumerate() {
                 if !active {
@@ -204,7 +209,7 @@ impl ContractSpec {
                     handoff_splits
                         .entry((split.effect.clone(), split.from.clone()))
                         .or_default()
-                        .insert(split.new_obs.clone());
+                        .insert((idx, split.new_obs.clone()));
                 }
             }
         }
@@ -214,11 +219,6 @@ impl ContractSpec {
                 .effects
                 .iter()
                 .any(|e| e.crash_cut && (!e.optional || enabled_optional_effects.contains(&e.name)));
-        // Under F10, unbounded crashes on a retryable effect are strictly unsolvable in finite horizon H.
-        // When `has_crash_cut_effects` is true, we compile an explicit K=1 fault-bounded product state space:
-        //   0..base_n          => (s, crash_budget_avail = true)
-        //   base_n..2*base_n   => (s, crash_budget_avail = false)
-        // and transparently attach `AssumptionRef("CRASH-K1")` to `model.assumptions`!
         let base_n = self.states.len();
         let num_states = if has_crash_cut_effects {
             base_n
@@ -232,6 +232,7 @@ impl ContractSpec {
                 "compiled state count {num_states} exceeds u16::MAX"
             )));
         }
+        let mut state_to_id = base_state_to_id.clone();
         let mut id_to_state = self.states.clone();
         if has_crash_cut_effects {
             for (i, s) in self.states.iter().enumerate() {
@@ -239,7 +240,6 @@ impl ContractSpec {
                 let pid = u16::try_from(base_n + i).map_err(|_| {
                     ContractError::IndexOverflow("post_crash state index exceeds u16::MAX".into())
                 })?;
-                // P1-13: keep `state_to_id` in complete bijection with `id_to_state`!
                 if state_to_id.insert(post_name.clone(), StateId(pid)).is_some() {
                     return Err(ContractError::DuplicateState(post_name));
                 }
@@ -247,8 +247,9 @@ impl ContractSpec {
             }
         }
 
+        // Source-contract resolution uses strictly `base_state_to_id`!
         let lookup_state = |ctx: &str, name: &str| -> Result<StateId, ContractError> {
-            state_to_id.get(name).copied().ok_or_else(|| {
+            base_state_to_id.get(name).copied().ok_or_else(|| {
                 ContractError::UnknownState {
                     context: ctx.into(),
                     state: name.into(),
@@ -375,17 +376,18 @@ impl ContractSpec {
                 }
                 let res = ResidualVec(r_arr);
 
-                // P0-3: Monotone refinement-only split composition!
-                // Active split tags are appended in sorted order to the base observation rather than
-                // overwritten, so adding catalog items ALWAYS refines (never coarsens) observations!
+                // P0-3: Globally injective item-indexed JSON-tuple observation refinement!
+                // On handoff effects with any catalog splits, EVERY transition is encoded as
+                // `serde_json::to_string(&(base_obs, [(item_idx, tag), ...]))`, making cross-state
+                // tag collisions AND string/delimiter collisions mathematically impossible!
                 let obs_name_owned: String;
-                let obs_name = if let Some(tags) = handoff_splits.get(&(eff.name.clone(), tr.from.clone())) {
-                    let mut s = tr.obs.clone();
-                    for t in tags {
-                        s.push('|');
-                        s.push_str(t);
-                    }
-                    obs_name_owned = s;
+                let obs_name = if eff.handoff_boundary.is_some() && !handoff_splits.is_empty() {
+                    let entries: Vec<(usize, &str)> = handoff_splits
+                        .get(&(eff.name.clone(), tr.from.clone()))
+                        .map(|tags| tags.iter().map(|(i, t)| (*i, t.as_str())).collect())
+                        .unwrap_or_default();
+                    obs_name_owned = serde_json::to_string(&(tr.obs.as_str(), entries))
+                        .map_err(|e| ContractError::Parse(e.to_string()))?;
                     obs_name_owned.as_str()
                 } else {
                     tr.obs.as_str()

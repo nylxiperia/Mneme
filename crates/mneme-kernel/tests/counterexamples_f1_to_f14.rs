@@ -1435,6 +1435,76 @@ fn regression_codex_v03_audit_p0_1_p0_2_p0_5() {
         EffectViability::LastSafeExitViolation,
         "P0-5: forced doomed handoff from goal state MUST be LastSafeExitViolation, not Safe(0)!"
     );
+
+    // P1-9: Unreachable state `B` with a cyclic policy branch MUST NOT make N3 disagree with Pathwise!
+    // States: 0=A, 1=B, 2=Goal; effect pre={0,1}: 0-(o0,1)->2, 1-(o1,1)->1
+    let model_p19 = KernelModel {
+        num_states: 3,
+        state_labels: vec!["A".into(), "B".into(), "G".into()],
+        goal: ss(3, &[2]),
+        effects: vec![eff(
+            0,
+            "act",
+            ss(3, &[0, 1]),
+            vec![
+                vec![(ObsId(0), ResidualVec([1]), StateId(2))],
+                vec![(ObsId(1), ResidualVec([1]), StateId(1))],
+                vec![],
+            ],
+        )],
+        assumptions: vec![],
+    };
+    let obj_p19 = Objective {
+        initial_belief: ss(3, &[0]), // B is unreachable!
+        residual_caps: ResidualVec([5]),
+        max_steps: 2,
+        max_expanded_states: 64,
+    };
+    let pol_p19 = Policy {
+        root: NodeId(1),
+        nodes: vec![
+            PolicyNode::Done,
+            PolicyNode::Effect {
+                effect_id: EffectId(0),
+                // Branch o1 (only emitted by unreachable B) points back to root NodeId(1)!
+                branches: BTreeMap::from([(ObsId(0), NodeId(0)), (ObsId(1), NodeId(1))]),
+            },
+        ],
+        receiver_roots: BTreeMap::new(),
+    };
+    assert_dual_verified(&model_p19, &obj_p19, &pol_p19, 1);
+
+    // Recheck Regression #1: Exact `max_sender_policies = 1` with exactly 1 valid handoff policy MUST NOT falsely truncate!
+    let model_exact1 = KernelModel {
+        num_states: 2,
+        state_labels: vec!["Pre".into(), "G".into()],
+        goal: ss(2, &[1]),
+        effects: vec![handoff_eff(
+            0,
+            "only_handoff",
+            0,
+            ss(2, &[0]),
+            vec![vec![(ObsId(0), ResidualVec([1]), StateId(1))], vec![]],
+        )],
+        assumptions: vec![],
+    };
+    let obj_exact1 = Objective {
+        initial_belief: ss(2, &[0]),
+        residual_caps: ResidualVec([5]),
+        max_steps: 2,
+        max_expanded_states: 64,
+    };
+    let cfg_exact1 = HandoffSearchConfig {
+        max_sender_steps: 1,
+        max_sender_policies: 1,
+    };
+    assert!(matches!(
+        solve_handoff_exact(&model_exact1, &obj_exact1, cfg_exact1).expect("exact1"),
+        KernelVerdict::SafeWithPlan {
+            worst_primary_cost: 1,
+            ..
+        }
+    ));
 }
 
 /// Independent naive Joint-K reference oracle (for Probe A 500-game differential fuzzing).
