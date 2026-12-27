@@ -55,6 +55,39 @@ pub enum CliCommand {
         instance: String,
         op_key: Option<String>,
     },
+    Run {
+        program: String,
+        ledger: String,
+        instance: String,
+        worker: String,
+        worker_args: Vec<String>,
+        blob_dir: Option<String>,
+        args: Option<String>,
+        now_ms: Option<u64>,
+        deadline_ms: Option<u64>,
+        max_inline_bytes: Option<usize>,
+        retry_unknown: bool,
+        late_event: Option<String>,
+        recover_unknown: Option<String>,
+        target_effect: Option<String>,
+        target_key: Option<String>,
+    },
+    Migrate {
+        old: String,
+        new: String,
+        ledger: String,
+        instance: String,
+        worker: Option<String>,
+        worker_args: Vec<String>,
+        blob_dir: Option<String>,
+        args: Option<String>,
+        target_effect: Option<String>,
+        query_effect: Option<String>,
+        items: Option<String>,
+        now_ms: Option<u64>,
+        deadline_ms: Option<u64>,
+        dry_run: bool,
+    },
     Lsp,
     Schema {
         target: SchemaTarget,
@@ -74,7 +107,7 @@ pub enum CliCommand {
     WorkerMock(BuiltinWorkerOpts),
 }
 
-pub const USAGE: &str = "Usage: mneme <check|fmt|emit-ir|explain|patch|verify|simulate|blame|lsp|schema|eval-bench|demo-m1|bench-wal|worker-mock> [options]";
+pub const USAGE: &str = "Usage: mneme <check|fmt|emit-ir|explain|patch|verify|simulate|blame|run|migrate|lsp|schema|eval-bench|demo-m1|bench-wal|worker-mock> [options]";
 
 pub fn parse_cli() -> Result<CliCommand, String> {
     let mut parser = lexopt::Parser::from_env();
@@ -99,6 +132,8 @@ pub fn parse_cli() -> Result<CliCommand, String> {
         "verify" => parse_verify(parser),
         "simulate" => parse_simulate(parser),
         "blame" => parse_blame(parser),
+        "run" => parse_run(parser),
+        "migrate" => parse_migrate(parser),
         "lsp" => parse_no_args(parser, CliCommand::Lsp),
         "schema" => parse_schema(parser),
         "eval-bench" => parse_eval_bench(parser),
@@ -425,6 +460,250 @@ fn parse_blame(mut parser: lexopt::Parser) -> Result<CliCommand, String> {
         ledger,
         instance,
         op_key,
+    })
+}
+
+fn parse_run(mut parser: lexopt::Parser) -> Result<CliCommand, String> {
+    let mut program = None;
+    let mut ledger = None;
+    let mut instance = None;
+    let mut worker = None;
+    let mut worker_args = Vec::new();
+    let mut blob_dir = None;
+    let mut args = None;
+    let mut now_ms = None;
+    let mut deadline_ms = None;
+    let mut max_inline_bytes = None;
+    let mut retry_unknown = false;
+    let mut late_event = None;
+    let mut recover_unknown = None;
+    let mut target_effect = None;
+    let mut target_key = None;
+
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Long("program") => {
+                let v = next_opt_str(&mut parser, "--program", false)?;
+                set_once(&mut program, v, "--program")?;
+            }
+            Long("ledger") => {
+                let v = next_opt_str(&mut parser, "--ledger", false)?;
+                set_once(&mut ledger, v, "--ledger")?;
+            }
+            Long("instance") => {
+                let v = next_opt_str(&mut parser, "--instance", false)?;
+                set_once(&mut instance, v, "--instance")?;
+            }
+            Long("worker") => {
+                let v = next_opt_str(&mut parser, "--worker", false)?;
+                set_once(&mut worker, v, "--worker")?;
+            }
+            Long("worker-arg") => {
+                // Allow dash-leading worker flags such as `--worker-arg --example-billing`
+                let v = next_opt_str(&mut parser, "--worker-arg", true)?;
+                worker_args.push(v);
+            }
+            Long("blob-dir") => {
+                let v = next_opt_str(&mut parser, "--blob-dir", false)?;
+                set_once(&mut blob_dir, v, "--blob-dir")?;
+            }
+            Long("args") => {
+                let v = next_opt_str(&mut parser, "--args", true)?;
+                set_once(&mut args, v, "--args")?;
+            }
+            Long("now-ms") => {
+                let v = next_opt_str(&mut parser, "--now-ms", false)?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--now-ms` integer `{v}`"))?;
+                set_once(&mut now_ms, n, "--now-ms")?;
+            }
+            Long("deadline-ms") => {
+                let v = next_opt_str(&mut parser, "--deadline-ms", false)?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--deadline-ms` integer `{v}`"))?;
+                set_once(&mut deadline_ms, n, "--deadline-ms")?;
+            }
+            Long("max-inline-bytes") => {
+                let v = next_opt_str(&mut parser, "--max-inline-bytes", false)?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--max-inline-bytes` integer `{v}`"))?;
+                set_once(&mut max_inline_bytes, n, "--max-inline-bytes")?;
+            }
+            Long("retry-unknown") => set_once_flag(&mut retry_unknown, "--retry-unknown")?,
+            Long("late-event") => {
+                let v = next_opt_str(&mut parser, "--late-event", true)?;
+                set_once(&mut late_event, v, "--late-event")?;
+            }
+            Long("recover-unknown") => {
+                let v = next_opt_str(&mut parser, "--recover-unknown", true)?;
+                set_once(&mut recover_unknown, v, "--recover-unknown")?;
+            }
+            Long("target-effect") => {
+                let v = next_opt_str(&mut parser, "--target-effect", false)?;
+                set_once(&mut target_effect, v, "--target-effect")?;
+            }
+            Long("target-key") => {
+                let v = next_opt_str(&mut parser, "--target-key", false)?;
+                set_once(&mut target_key, v, "--target-key")?;
+            }
+            other => return Err(format!("unknown option `{other:?}` for `run`")),
+        }
+    }
+    let (Some(program), Some(ledger), Some(instance), Some(worker)) =
+        (program, ledger, instance, worker)
+    else {
+        return Err("Usage: mneme run --program <prog.mn|json> --ledger <db> --instance <id> --worker <cmd> [--worker-arg <arg>...] [--blob-dir <dir>] [--args <json>] [--now-ms <ms>] [--deadline-ms <ms>] [--retry-unknown]".to_string());
+    };
+    if late_event.is_some() && recover_unknown.is_some() {
+        return Err("`--late-event` and `--recover-unknown` are mutually exclusive".to_string());
+    }
+    if (late_event.is_some() || recover_unknown.is_some())
+        && (target_effect.is_none() || target_key.is_none())
+    {
+        return Err(
+            "`--late-event` / `--recover-unknown` require both `--target-effect` and `--target-key`"
+                .to_string(),
+        );
+    }
+    if (target_effect.is_some() || target_key.is_some())
+        && late_event.is_none()
+        && recover_unknown.is_none()
+    {
+        return Err(
+            "`--target-effect` and `--target-key` are only valid with `--late-event` or `--recover-unknown`"
+                .to_string(),
+        );
+    }
+    Ok(CliCommand::Run {
+        program,
+        ledger,
+        instance,
+        worker,
+        worker_args,
+        blob_dir,
+        args,
+        now_ms,
+        deadline_ms,
+        max_inline_bytes,
+        retry_unknown,
+        late_event,
+        recover_unknown,
+        target_effect,
+        target_key,
+    })
+}
+
+fn parse_migrate(mut parser: lexopt::Parser) -> Result<CliCommand, String> {
+    let mut old = None;
+    let mut new = None;
+    let mut ledger = None;
+    let mut instance = None;
+    let mut worker = None;
+    let mut worker_args = Vec::new();
+    let mut blob_dir = None;
+    let mut args = None;
+    let mut target_effect = None;
+    let mut query_effect = None;
+    let mut items = None;
+    let mut now_ms = None;
+    let mut deadline_ms = None;
+    let mut dry_run = false;
+
+    while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
+        match arg {
+            Long("old") => {
+                let v = next_opt_str(&mut parser, "--old", false)?;
+                set_once(&mut old, v, "--old")?;
+            }
+            Long("new") => {
+                let v = next_opt_str(&mut parser, "--new", false)?;
+                set_once(&mut new, v, "--new")?;
+            }
+            Long("ledger") => {
+                let v = next_opt_str(&mut parser, "--ledger", false)?;
+                set_once(&mut ledger, v, "--ledger")?;
+            }
+            Long("instance") => {
+                let v = next_opt_str(&mut parser, "--instance", false)?;
+                set_once(&mut instance, v, "--instance")?;
+            }
+            Long("worker") => {
+                let v = next_opt_str(&mut parser, "--worker", false)?;
+                set_once(&mut worker, v, "--worker")?;
+            }
+            Long("worker-arg") => {
+                let v = next_opt_str(&mut parser, "--worker-arg", true)?;
+                worker_args.push(v);
+            }
+            Long("blob-dir") => {
+                let v = next_opt_str(&mut parser, "--blob-dir", false)?;
+                set_once(&mut blob_dir, v, "--blob-dir")?;
+            }
+            Long("args") => {
+                let v = next_opt_str(&mut parser, "--args", true)?;
+                set_once(&mut args, v, "--args")?;
+            }
+            Long("target-effect") => {
+                let v = next_opt_str(&mut parser, "--target-effect", false)?;
+                set_once(&mut target_effect, v, "--target-effect")?;
+            }
+            Long("query-effect") => {
+                let v = next_opt_str(&mut parser, "--query-effect", false)?;
+                set_once(&mut query_effect, v, "--query-effect")?;
+            }
+            Long("items") => {
+                let v = next_opt_str(&mut parser, "--items", false)?;
+                set_once(&mut items, v, "--items")?;
+            }
+            Long("now-ms") => {
+                let v = next_opt_str(&mut parser, "--now-ms", false)?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--now-ms` integer `{v}`"))?;
+                set_once(&mut now_ms, n, "--now-ms")?;
+            }
+            Long("deadline-ms") => {
+                let v = next_opt_str(&mut parser, "--deadline-ms", false)?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid `--deadline-ms` integer `{v}`"))?;
+                set_once(&mut deadline_ms, n, "--deadline-ms")?;
+            }
+            Long("dry-run") => set_once_flag(&mut dry_run, "--dry-run")?,
+            other => return Err(format!("unknown option `{other:?}` for `migrate`")),
+        }
+    }
+    let (Some(old), Some(new), Some(ledger), Some(instance)) = (old, new, ledger, instance) else {
+        return Err("Usage: mneme migrate --old <old.mn|json> --new <new.mn|json> --ledger <db> --instance <id> [--worker <cmd> --worker-arg <arg>...] [--blob-dir <dir>] [--args <json>] [--target-effect <eff> --query-effect <q> --items <csv>] [--dry-run]".to_string());
+    };
+    let has_any_epi = target_effect.is_some() || query_effect.is_some() || items.is_some();
+    if has_any_epi && (target_effect.is_none() || query_effect.is_none() || items.is_none()) {
+        return Err(
+            "`--target-effect`, `--query-effect`, and `--items` must be provided together"
+                .to_string(),
+        );
+    }
+    if worker.is_none() && !worker_args.is_empty() {
+        return Err("`--worker-arg` requires `--worker`".to_string());
+    }
+    Ok(CliCommand::Migrate {
+        old,
+        new,
+        ledger,
+        instance,
+        worker,
+        worker_args,
+        blob_dir,
+        args,
+        target_effect,
+        query_effect,
+        items,
+        now_ms,
+        deadline_ms,
+        dry_run,
     })
 }
 

@@ -1484,9 +1484,30 @@ export class MnemeWorker {
 	}
 }
 
+function parseCommittedItems(args: string[]): Set<string> {
+	const items = new Set<string>();
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--committed-items" && i + 1 < args.length) {
+			for (const k of args[i + 1].split(",")) {
+				const trimmed = k.trim();
+				if (trimmed) items.add(trimmed);
+			}
+		} else if (arg?.startsWith("--committed-items=")) {
+			for (const k of arg.slice("--committed-items=".length).split(",")) {
+				const trimmed = k.trim();
+				if (trimmed) items.add(trimmed);
+			}
+		}
+	}
+	return items;
+}
+
 async function runExampleBilling(honest: boolean): Promise<void> {
 	const worker = new MnemeWorker();
 	let chargeCount = 0;
+	let refundCount = 0;
+	const committedItems = parseCommittedItems(process.argv.slice(2));
 
 	worker.register("billing.charge", async (ctx) => {
 		ctx.emitEvent(valStr("charging_in_typescript"), {
@@ -1504,6 +1525,7 @@ async function runExampleBilling(honest: boolean): Promise<void> {
 		);
 		const doCharge = (): MnemeVal => {
 			chargeCount += 1;
+			committedItems.add(ctx.opId.business_key);
 			return valRecord({
 				charged: valBool(true),
 				lang: valStr("typescript"),
@@ -1512,6 +1534,44 @@ async function runExampleBilling(honest: boolean): Promise<void> {
 			});
 		};
 		return honest ? await worker.idempotentGetOrRun(ctx, doCharge) : doCharge();
+	});
+
+	worker.register("billing.query_charge", (ctx) => {
+		let key = ctx.opId.business_key;
+		if (
+			typeof ctx.inputVal === "object" &&
+			ctx.inputVal !== null &&
+			"Record" in ctx.inputVal
+		) {
+			const rec = ctx.inputVal.Record;
+			const itemVal = rec.item_key ?? rec.order_id;
+			if (
+				typeof itemVal === "object" &&
+				itemVal !== null &&
+				"Str" in itemVal &&
+				typeof itemVal.Str === "string"
+			) {
+				key = itemVal.Str;
+			}
+		}
+		return valRecord({
+			committed: valBool(committedItems.has(key)),
+			item_key: valStr(key),
+			lang: valStr("typescript"),
+		});
+	});
+
+	worker.register("billing.refund", async (ctx) => {
+		const doRefund = (): MnemeVal => {
+			refundCount += 1;
+			return valRecord({
+				refunded: valBool(true),
+				lang: valStr("typescript"),
+				refund_seq: valInt(refundCount),
+				dedup_key: valStr(ctx.dedupKey ?? ""),
+			});
+		};
+		return honest ? await worker.idempotentGetOrRun(ctx, doRefund) : doRefund();
 	});
 
 	await worker.serveForever();

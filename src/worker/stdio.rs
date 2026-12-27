@@ -234,6 +234,159 @@ impl StdioWorkerClient {
         self.recv_timeout(Duration::from_secs(30))
     }
 
+    /// Invoke a read-only (non-outbox) worker effect with bounded deadline, optional blob spill,
+    /// strict reply identity checks, and response BlobRef verification.
+    /// Used by both live `EffectKind::ReadOnly` execution (`mneme run`) and L4 `PreFetchQuery`
+    /// execution (`mneme migrate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_readonly(
+        &mut self,
+        instance_id: &str,
+        fencing_epoch: u64,
+        attempt_id: AttemptId,
+        op_id: &OperationId,
+        effect_id: &EffectId,
+        contract_ver: u32,
+        deadline_ms: u64,
+        input: &Val,
+        blobs: &mut BlobStore,
+        max_inline_bytes: usize,
+    ) -> Result<WorkerMessage, WorkerError> {
+        let mut wire_input = input.clone();
+        let mut blob_refs = Vec::new();
+        let (spilled_in, bref_opt) = blobs
+            .spill_and_pin_if_large(
+                &wire_input,
+                max_inline_bytes,
+                86_400_000,
+                &op_id.canonical_key(),
+            )
+            .map_err(|e| WorkerError::Io(format!("readonly input blob spill+pin: {e:?}")))?;
+        if let Some(bref) = bref_opt {
+            wire_input = spilled_in;
+            blob_refs.push(bref);
+        }
+
+        let invoke = WorkerMessage::Invoke {
+            attempt_id: attempt_id.clone(),
+            instance_id: instance_id.to_string(),
+            op_id: op_id.clone(),
+            effect_id: effect_id.clone(),
+            contract_ver,
+            fencing_epoch,
+            dedup_key: None,
+            deadline_ms,
+            input: wire_input,
+            blob_refs,
+        };
+        let encoded = serde_json::to_string(&invoke)
+            .map_err(|e| WorkerError::Protocol(format!("serialize readonly invoke: {e}")))?;
+        if encoded.len() + 1 > MAX_NDJSON_LINE_BYTES {
+            return Err(WorkerError::Protocol(format!(
+                "NDJSON_LINE_TOO_LONG: outbound frame {} bytes exceeds {MAX_NDJSON_LINE_BYTES} bytes",
+                encoded.len() + 1
+            )));
+        }
+        self.send_serialized(encoded)?;
+
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms.clamp(50, 60_000));
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.send_cancel_best_effort(&WorkerMessage::CancelRequested {
+                    attempt_id: attempt_id.clone(),
+                    instance_id: instance_id.to_string(),
+                    emitter_epoch: fencing_epoch,
+                });
+                return Err(WorkerError::Timeout);
+            }
+            let reply = match self.recv_timeout(remaining) {
+                Ok(m) => m,
+                Err(WorkerError::Timeout) => {
+                    self.send_cancel_best_effort(&WorkerMessage::CancelRequested {
+                        attempt_id: attempt_id.clone(),
+                        instance_id: instance_id.to_string(),
+                        emitter_epoch: fencing_epoch,
+                    });
+                    return Err(WorkerError::Timeout);
+                }
+                Err(e) => return Err(e),
+            };
+            match reply {
+                WorkerMessage::Event {
+                    correlation_id,
+                    instance_id: ev_inst,
+                    emitter_epoch,
+                    ..
+                } => {
+                    if ev_inst != instance_id
+                        || correlation_id != attempt_id.0
+                        || emitter_epoch != fencing_epoch
+                    {
+                        return Err(WorkerError::Protocol(format!(
+                            "EVENT_IDENTITY_MISMATCH: expected ({instance_id}, {}, epoch={fencing_epoch}), got ({ev_inst}, {correlation_id}, epoch={emitter_epoch})",
+                            attempt_id.0
+                        )));
+                    }
+                }
+                WorkerMessage::Completed {
+                    attempt_id: ref rep_att,
+                    instance_id: ref rep_inst,
+                    emitter_epoch,
+                    ref blob_refs,
+                    ..
+                } => {
+                    if rep_inst != instance_id
+                        || rep_att != &attempt_id
+                        || emitter_epoch != fencing_epoch
+                    {
+                        return Err(WorkerError::Protocol(format!(
+                            "REPLY_IDENTITY_MISMATCH: expected ({instance_id}, {}, epoch={fencing_epoch}), got ({rep_inst}, {}, epoch={emitter_epoch})",
+                            attempt_id.0, rep_att.0
+                        )));
+                    }
+                    for bref in blob_refs {
+                        blobs.get(bref).map_err(|e| {
+                            WorkerError::Protocol(format!(
+                                "INVALID_RESPONSE_BLOB_REF `{}`: {e:?}",
+                                bref.blake3
+                            ))
+                        })?;
+                    }
+                    return Ok(reply);
+                }
+                WorkerMessage::Failed {
+                    attempt_id: ref rep_att,
+                    instance_id: ref rep_inst,
+                    emitter_epoch,
+                    ..
+                }
+                | WorkerMessage::Unknown {
+                    attempt_id: ref rep_att,
+                    instance_id: ref rep_inst,
+                    emitter_epoch,
+                    ..
+                } => {
+                    if rep_inst != instance_id
+                        || rep_att != &attempt_id
+                        || emitter_epoch != fencing_epoch
+                    {
+                        return Err(WorkerError::Protocol(format!(
+                            "REPLY_IDENTITY_MISMATCH: expected ({instance_id}, {}, epoch={fencing_epoch}), got ({rep_inst}, {}, epoch={emitter_epoch})",
+                            attempt_id.0, rep_att.0
+                        )));
+                    }
+                    return Ok(reply);
+                }
+                other => {
+                    return Err(WorkerError::Protocol(format!(
+                        "unexpected readonly worker reply: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
     /// Invoke a single external operation through the subprocess worker:
     /// - Spills large `Invoke` inputs to `BlobStore` BEFORE dispatch and pins them to the obligation (P1-2!)
     /// - Enforces strict `(instance_id, attempt_id, fencing_epoch)` binding on ALL replies & events (P0-8!)

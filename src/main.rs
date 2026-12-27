@@ -2,17 +2,22 @@ mod cli_args;
 
 use cli_args::{CliCommand, parse_cli};
 use mneme::bench::run_wal_fanout_benchmark;
+use mneme::blob::BlobStore;
 use mneme::cli_m3::{PatchSpec, apply_semantic_patch, run_blame, run_explain_slice, run_simulate_cli};
 use mneme::eval_harness::run_eval_benchmark;
-use mneme::ir::{EffectId, Val};
+use mneme::ir::{EffectId, OperationId, Val};
 use mneme::ledger::Ledger;
+use mneme::live::{
+    LiveMigrateConfig, LiveMigrateOutcome, LiveRunConfig, LiveRunMode, execute_live_migration,
+    run_live_workflow,
+};
 use mneme::lsp::run_lsp_stdio;
 use mneme::scenarios::run_all_m1_scenarios;
 use mneme::schema::{FmtErrorReport, PatchErrorReport, export_schema};
 use mneme::sim::FaultSchedule;
 use mneme::syntax::{check_mneme, compile_mneme, format_mneme, load_program_auto};
 use mneme::verify::{EpistemicContext, RolloutDecision, verify_takeover};
-use mneme::worker::run_builtin_worker_stdio;
+use mneme::worker::{StdioWorkerClient, run_builtin_worker_stdio};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -410,6 +415,278 @@ fn main() -> ExitCode {
                 Ok(rep) => print_json(&rep),
                 Err(e) => {
                     eprintln!("blame error: {e:?}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Run {
+            program,
+            ledger,
+            instance,
+            worker,
+            worker_args,
+            blob_dir,
+            args,
+            now_ms,
+            deadline_ms,
+            max_inline_bytes,
+            retry_unknown,
+            late_event,
+            recover_unknown,
+            target_effect,
+            target_key,
+        } => {
+            let prog = match load_program_auto(&program) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("load program: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mode = if let Some(raw_ev) = late_event {
+                let txt = fs::read_to_string(&raw_ev).unwrap_or(raw_ev);
+                let ev: Val = match serde_json::from_str(&txt) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("parse --late-event JSON: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                LiveRunMode::LateEvent {
+                    event: ev,
+                    target_op: OperationId::new(
+                        instance.clone(),
+                        target_effect.unwrap_or_default(),
+                        target_key.unwrap_or_default(),
+                    ),
+                }
+            } else if let Some(raw_ev) = recover_unknown {
+                let txt = fs::read_to_string(&raw_ev).unwrap_or(raw_ev);
+                let ev: Val = match serde_json::from_str(&txt) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("parse --recover-unknown JSON: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                LiveRunMode::UnknownRecovery {
+                    event: ev,
+                    target_op: OperationId::new(
+                        instance.clone(),
+                        target_effect.unwrap_or_default(),
+                        target_key.unwrap_or_default(),
+                    ),
+                }
+            } else {
+                let wf_args: Vec<Val> = match args {
+                    Some(raw_or_path) => {
+                        let txt = fs::read_to_string(&raw_or_path).unwrap_or(raw_or_path);
+                        match serde_json::from_str(&txt) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("parse --args JSON: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                LiveRunMode::Workflow(wf_args)
+            };
+
+            let mut db = match Ledger::open_file(&PathBuf::from(&ledger)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("open ledger: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut blobs = match blob_dir {
+                Some(ref dir) => match BlobStore::open_dir(dir) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("open blob-dir `{dir}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => BlobStore::in_memory(),
+            };
+            let wargs_ref: Vec<&str> = worker_args.iter().map(String::as_str).collect();
+            let mut client = match StdioWorkerClient::spawn(&worker, &wargs_ref) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("spawn worker `{worker}`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut cfg = LiveRunConfig::default();
+            if let Some(ms) = now_ms {
+                cfg.now_ms = ms;
+            }
+            if let Some(ms) = deadline_ms {
+                cfg.deadline_ms = ms;
+            }
+            if let Some(max_b) = max_inline_bytes {
+                cfg.max_inline_bytes = max_b;
+            }
+            cfg.retry_unknown_on_restart = retry_unknown;
+
+            let run_res = run_live_workflow(&prog, &mut db, &mut blobs, &mut client, &instance, mode, &cfg);
+            let _ = client.shutdown();
+            match run_res {
+                Ok(rep) => print_json(&rep),
+                Err(e) => {
+                    eprintln!("run error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliCommand::Migrate {
+            old,
+            new,
+            ledger,
+            instance,
+            worker,
+            worker_args,
+            blob_dir,
+            args,
+            target_effect,
+            query_effect,
+            items,
+            now_ms,
+            deadline_ms,
+            dry_run,
+        } => {
+            let old_prog = match load_program_auto(&old) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("load old program: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let new_prog = match load_program_auto(&new) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("load new program: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let wf_args: Vec<Val> = match args {
+                Some(raw_or_path) => {
+                    let txt = fs::read_to_string(&raw_or_path).unwrap_or(raw_or_path);
+                    match serde_json::from_str(&txt) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("parse --args JSON: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                None => Vec::new(),
+            };
+            let ledger_path = PathBuf::from(&ledger);
+            let mut db = if dry_run {
+                match Ledger::open_existing_read_only(&ledger_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("open ledger (read-only dry-run): {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                if !ledger_path.is_file() {
+                    eprintln!("open ledger: file does not exist `{ledger}`");
+                    return ExitCode::FAILURE;
+                }
+                match Ledger::open_file(&ledger_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("open ledger: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let mut blobs = match blob_dir {
+                Some(ref dir) => match BlobStore::open_dir(dir) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("open blob-dir `{dir}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => BlobStore::in_memory(),
+            };
+            let epi_ctx = match (target_effect, query_effect, items) {
+                (Some(te), Some(qe), Some(items_csv)) => {
+                    let item_list: Vec<String> = items_csv
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    Some(EpistemicContext::for_snapshot(
+                        EffectId(te),
+                        EffectId(qe),
+                        item_list,
+                    ))
+                }
+                _ => None,
+            };
+            let mut worker_client = match (dry_run, worker) {
+                (false, Some(ref wcmd)) => {
+                    let wargs_ref: Vec<&str> = worker_args.iter().map(String::as_str).collect();
+                    match StdioWorkerClient::spawn(wcmd, &wargs_ref) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            eprintln!("spawn old worker `{wcmd}`: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let mut cfg = LiveMigrateConfig {
+                dry_run,
+                ..LiveMigrateConfig::default()
+            };
+            if let Some(ms) = now_ms {
+                cfg.now_ms = ms;
+            }
+            if let Some(ms) = deadline_ms {
+                cfg.deadline_ms = ms;
+            }
+
+            let mig_res = execute_live_migration(
+                &old_prog,
+                &new_prog,
+                &wf_args,
+                &mut db,
+                &mut blobs,
+                worker_client.as_mut(),
+                &instance,
+                epi_ctx.as_ref(),
+                &cfg,
+            );
+            if let Some(c) = worker_client {
+                let _ = c.shutdown();
+            }
+            match mig_res {
+                Ok(rep) => {
+                    let code = match rep.outcome {
+                        LiveMigrateOutcome::Upgraded
+                        | LiveMigrateOutcome::MigratedAndUpgraded
+                        | LiveMigrateOutcome::DryRunUpgradeReady
+                        | LiveMigrateOutcome::DryRunMigratePlan => ExitCode::SUCCESS,
+                        LiveMigrateOutcome::Rejected => ExitCode::from(2),
+                        LiveMigrateOutcome::Pinned
+                        | LiveMigrateOutcome::PostPreFetchNotUpgradeable => ExitCode::from(3),
+                        LiveMigrateOutcome::CasConflict => ExitCode::from(4),
+                    };
+                    let _ = print_json(&rep);
+                    code
+                }
+                Err(e) => {
+                    eprintln!("migrate error: {e}");
                     ExitCode::FAILURE
                 }
             }

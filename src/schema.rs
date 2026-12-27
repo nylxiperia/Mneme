@@ -175,6 +175,10 @@ fn cli_schemas() -> BTreeMap<&'static str, Value> {
     m.insert("mneme.verify.v1", bounded_schema::<VerificationReport>());
     m.insert("mneme.simulate.v1", bounded_schema::<SimulateReport>());
     m.insert("mneme.blame.v1", bounded_schema::<BlameReport>());
+    #[cfg(feature = "worker-process")]
+    m.insert("mneme.run.v1", bounded_schema::<crate::live::LiveRunReport>());
+    #[cfg(feature = "worker-process")]
+    m.insert("mneme.migrate.v1", bounded_schema::<crate::live::LiveMigrateReport>());
     #[cfg(feature = "demos")]
     m.insert("mneme.eval_bench.v1", bounded_schema::<EvalBenchReport>());
     m

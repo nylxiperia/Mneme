@@ -14,6 +14,8 @@ pub mod cli_m3;
 pub mod eval_harness;
 pub mod ir;
 pub mod ledger;
+#[cfg(feature = "worker-process")]
+pub mod live;
 #[cfg(feature = "lsp")]
 pub mod lsp;
 pub mod machine;

@@ -68,6 +68,11 @@ path = "tests/m5_polyglot_workers_and_eval.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "m6_live_run_and_migrate"
+path = "tests/m6_live_run_and_migrate.rs"
+required-features = ["cli"]
+
+[[test]]
 name = "wave0_p0_regressions"
 path = "tests/wave0_p0_regressions.rs"
 required-features = ["cli"]

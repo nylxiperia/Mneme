@@ -72,7 +72,9 @@ cargo run --locked -- check <file.mn>
 cargo run --locked -- fmt <file.mn> [--write]
 cargo run --locked -- emit-ir <file.mn> [--out <prog.json>]
 
-# Agent lifecycle & verification commands
+# Agent lifecycle, live execution & verification commands
+cargo run --locked -- run --program <prog.mn|json> --ledger <db> --instance <id> --worker <cmd> [--worker-arg <arg>...] [--args <json>]
+cargo run --locked -- migrate --old <old.mn|json> --new <new.mn|json> --ledger <db> --instance <id> [--worker <cmd> --worker-arg <arg>...] [--dry-run]
 cargo run --locked -- explain --slice <prog.mn|json> [--ledger <db> --instance <id>] [--retirement <eff>]
 cargo run --locked -- verify --old <old.mn|json> --new <new.mn|json> --ledger <db> --instance <id> [--apply-cas]
 cargo run --locked -- simulate --program <prog.mn|json> --ledger <db> --instance <id> [--faults <faults.json>]
@@ -80,10 +82,11 @@ cargo run --locked -- blame --ledger <db> --instance <id> [--op-key <key>]
 cargo run --locked -- schema [--target all|program|worker|cli|grammar]
 cargo run --locked -- lsp
 
-# Built-in verification demos & empirical benchmarks
+# Built-in verification demos, WAL benchmark & cross-stack eval
 cargo run --locked -- demo-m1 --compact
 cargo run --locked -- eval-bench
 cargo run --locked -- bench-wal --tasks 200
+python3 eval/cross_stack/run_benchmark.py --mode baseline
 ```
 
 ## License

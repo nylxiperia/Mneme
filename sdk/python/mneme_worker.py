@@ -960,10 +960,22 @@ class MnemeWorker:
                     self._active_cancel_events.pop(key, None)
 
 
+def _parse_committed_items(argv: list[str]) -> set[str]:
+    items: set[str] = set()
+    for i, arg in enumerate(argv):
+        if arg == "--committed-items" and i + 1 < len(argv):
+            items.update(k.strip() for k in argv[i + 1].split(",") if k.strip())
+        elif arg.startswith("--committed-items="):
+            raw = arg.split("=", 1)[1]
+            items.update(k.strip() for k in raw.split(",") if k.strip())
+    return items
+
+
 def _run_example_billing(honest: bool = True) -> None:
-    """Built-in runnable billing worker for live Rust subprocess & conformance integration tests."""
+    """Built-in runnable billing worker for live Rust subprocess, migration & conformance tests."""
     worker = MnemeWorker()
-    counter = {"charges": 0}
+    counter = {"charges": 0, "refunds": 0}
+    committed_items = _parse_committed_items(sys.argv[1:])
 
     @worker.effect("billing.charge")
     def handle_charge(ctx: InvokeContext) -> Any:
@@ -982,6 +994,7 @@ def _run_example_billing(honest: bool = True) -> None:
 
         def do_charge() -> Any:
             counter["charges"] += 1
+            committed_items.add(ctx.op_id["business_key"])
             return val_record(
                 {
                     "charged": val_bool(True),
@@ -994,6 +1007,40 @@ def _run_example_billing(honest: bool = True) -> None:
         if honest:
             return worker.idempotent_get_or_run(ctx, do_charge)
         return do_charge()
+
+    @worker.effect("billing.query_charge")
+    def handle_query_charge(ctx: InvokeContext) -> Any:
+        key = ctx.op_id["business_key"]
+        if isinstance(ctx.input, dict) and "Record" in ctx.input:
+            rec = ctx.input["Record"]
+            if isinstance(rec, dict):
+                item_v = rec.get("item_key") or rec.get("order_id")
+                if isinstance(item_v, dict) and isinstance(item_v.get("Str"), str):
+                    key = item_v["Str"]
+        return val_record(
+            {
+                "committed": val_bool(key in committed_items),
+                "item_key": val_str(key),
+                "lang": val_str("python"),
+            }
+        )
+
+    @worker.effect("billing.refund")
+    def handle_refund(ctx: InvokeContext) -> Any:
+        def do_refund() -> Any:
+            counter["refunds"] += 1
+            return val_record(
+                {
+                    "refunded": val_bool(True),
+                    "lang": val_str("python"),
+                    "refund_seq": val_int(counter["refunds"]),
+                    "dedup_key": val_str(ctx.dedup_key or ""),
+                }
+            )
+
+        if honest:
+            return worker.idempotent_get_or_run(ctx, do_refund)
+        return do_refund()
 
     worker.serve_forever()
 
