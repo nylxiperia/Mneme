@@ -1,0 +1,17 @@
+[package]
+name = "mneme-kernel"
+version.workspace = true
+edition.workspace = true
+description = "Pure, domain-agnostic open-world epistemic effect & bounded adversarial strategy synthesis kernel"
+license.workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
