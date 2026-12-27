@@ -166,6 +166,32 @@ pub fn run_explain_slice(
                             .and_then(|c| c.reconcile.as_ref())
                             == Some(target)
                 }
+                FutureCommitment::MultiStateLifecycle { effect, .. } => {
+                    effect == target
+                        || prog
+                            .contracts
+                            .get(effect)
+                            .and_then(|c| c.reconcile.as_ref())
+                            == Some(target)
+                }
+                FutureCommitment::CrossEffectCoupled {
+                    lhs_effect,
+                    rhs_effect,
+                    ..
+                } => {
+                    lhs_effect == target
+                        || rhs_effect == target
+                        || prog
+                            .contracts
+                            .get(lhs_effect)
+                            .and_then(|c| c.reconcile.as_ref())
+                            == Some(target)
+                        || prog
+                            .contracts
+                            .get(rhs_effect)
+                            .and_then(|c| c.reconcile.as_ref())
+                            == Some(target)
+                }
             };
             if matches {
                 dep_future.push(format!("{f:?}"));

@@ -630,6 +630,20 @@ pub enum FutureCommitment {
         refund_effect: EffectId,
     },
     AggregateOnly { charge_effect: EffectId },
+    /// M7 Multi-valued finite lifecycle commitment (e.g. `NotApplied / Authorized / Captured / Refunded`).
+    MultiStateLifecycle {
+        effect: EffectId,
+        states: Vec<String>,
+        item_keys: Vec<String>,
+    },
+    /// M7 Cross-effect coupled invariant: `lhs_effect[k] == lhs_state => rhs_effect[k] == rhs_state`.
+    CrossEffectCoupled {
+        lhs_effect: EffectId,
+        lhs_state: String,
+        rhs_effect: EffectId,
+        rhs_state: String,
+        item_keys: Vec<String>,
+    },
 }
 
 /// Independently frozen commitment artifact attached to a release.

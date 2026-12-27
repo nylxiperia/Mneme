@@ -545,6 +545,30 @@ impl<'a> Parser<'a> {
                         self.expect(SyntaxKind::STRING, "charge effect string");
                         self.expect(SyntaxKind::R_PAREN, "`)`");
                     }
+                    Some(SyntaxKind::KW_STATE_MACHINE) => {
+                        self.bump();
+                        self.expect(SyntaxKind::L_PAREN, "`(`");
+                        self.expect(SyntaxKind::STRING, "target effect string");
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.parse_string_list();
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.parse_string_list();
+                        self.expect(SyntaxKind::R_PAREN, "`)`");
+                    }
+                    Some(SyntaxKind::KW_COUPLED_INVARIANT) => {
+                        self.bump();
+                        self.expect(SyntaxKind::L_PAREN, "`(`");
+                        self.expect(SyntaxKind::STRING, "lhs effect string");
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.expect(SyntaxKind::STRING, "lhs state string");
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.expect(SyntaxKind::STRING, "rhs effect string");
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.expect(SyntaxKind::STRING, "rhs state string");
+                        self.expect(SyntaxKind::COMMA, "`,`");
+                        self.parse_string_list();
+                        self.expect(SyntaxKind::R_PAREN, "`)`");
+                    }
                     _ => self.bump_error_token("expected commitment keyword"),
                 }
                 self.expect(SyntaxKind::SEMI, "`;`");

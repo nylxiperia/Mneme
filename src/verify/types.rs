@@ -2,6 +2,7 @@
 
 use crate::ir::EffectId;
 use crate::ledger::{Ledger, LedgerError, TakeoverTicket, VerificationSnapshot};
+use crate::verify::l4_multivalue::MultiValuedWitness;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -133,6 +134,8 @@ pub struct VerificationReport {
     pub layers: Vec<LayerVerdict>,
     pub counterexample_trace: Vec<String>,
     pub epistemic_witness: Option<TwoWorldWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multivalued_witness: Option<MultiValuedWitness>,
     pub l1_replayed_ops: usize,
     pub l2_unsettled_obligations: usize,
     pub l3_fault_scenarios_run: usize,

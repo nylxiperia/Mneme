@@ -73,6 +73,10 @@ path = "tests/m6_live_run_and_migrate.rs"
 required-features = ["cli"]
 
 [[test]]
+name = "m7_multivalue_and_auto_l4"
+path = "tests/m7_multivalue_and_auto_l4.rs"
+
+[[test]]
 name = "wave0_p0_regressions"
 path = "tests/wave0_p0_regressions.rs"
 required-features = ["cli"]

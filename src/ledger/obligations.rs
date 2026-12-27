@@ -834,14 +834,38 @@ impl Ledger {
             }
         }
         // Normalize & validate `PreFetchedEvidence` using the single shared `PrefetchedFact`
-        // contract so reconciliation and L4 always observe identical facts (closes P1-02!).
+        // contract for binary facts, or multi-state `{ item_key, state }` for M7 multi-valued facts!
         let normalized_effect: Option<EffectId> = if kind == PublicFactKind::PreFetchedEvidence {
-            let pf = extract_prefetched_fact(op_id, effect_id, payload).ok_or_else(|| {
-                LedgerError::InvalidTransition(
-                    "PREFETCH_FACT_INVALID: PreFetchedEvidence requires consistent effect/op identity, item_key, and boolean committed".to_string(),
-                )
-            })?;
-            Some(pf.effect_id)
+            if let Some(pf) = extract_prefetched_fact(op_id, effect_id, payload) {
+                Some(pf.effect_id)
+            } else {
+                // Allow M7 multi-state pre-fetched evidence carrying consistent effect/item_key + non-empty `state` string
+                let resolved_eff = match (effect_id, op_id) {
+                    (Some(e), Some(op)) if e.0 != op.namespace => None,
+                    (Some(e), _) => Some(e.clone()),
+                    (None, Some(op)) => Some(EffectId(op.namespace.clone())),
+                    (None, None) => None,
+                };
+                let has_item = payload
+                    .get_field("item_key")
+                    .and_then(Val::as_str)
+                    .is_some()
+                    || op_id.is_some();
+                let has_state = payload
+                    .get_field("state")
+                    .and_then(Val::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if let Some(eff) = resolved_eff
+                    && has_item
+                    && has_state
+                {
+                    Some(eff)
+                } else {
+                    return Err(LedgerError::InvalidTransition(
+                        "PREFETCH_FACT_INVALID: PreFetchedEvidence requires consistent effect/op identity, item_key, and boolean `committed` or non-empty string `state`".to_string(),
+                    ));
+                }
+            }
         } else {
             effect_id.cloned()
         };

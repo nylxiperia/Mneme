@@ -332,7 +332,9 @@ fn relevant_indices(ctx: &EpistemicContext, commitments: &[FutureCommitment]) ->
                     }
                 }
             }
-            FutureCommitment::AggregateOnly { .. } => {}
+            FutureCommitment::AggregateOnly { .. }
+            | FutureCommitment::MultiStateLifecycle { .. }
+            | FutureCommitment::CrossEffectCoupled { .. } => {}
         }
     }
     set.into_iter().collect()

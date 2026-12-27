@@ -590,6 +590,41 @@ impl<'a> LowerCtx<'a> {
                         charge_effect: EffectId(strs[0].clone()),
                     });
                 }
+                Some(SyntaxKind::KW_STATE_MACHINE) if !strs.is_empty() => {
+                    let lists: Vec<SyntaxNode> = rule
+                        .children()
+                        .filter(|c| c.kind() == SyntaxKind::LIST_EXPR)
+                        .collect();
+                    let states = lists
+                        .first()
+                        .map(|l| self.lower_string_list(l))
+                        .unwrap_or_default();
+                    let item_keys = lists
+                        .get(1)
+                        .map(|l| self.lower_string_list(l))
+                        .unwrap_or_default();
+                    if states.len() < 2 {
+                        self.err_node(&rule, "state_machine requires at least 2 distinct states");
+                    } else {
+                        future_commitments.push(FutureCommitment::MultiStateLifecycle {
+                            effect: EffectId(strs[0].clone()),
+                            states,
+                            item_keys,
+                        });
+                    }
+                }
+                Some(SyntaxKind::KW_COUPLED_INVARIANT) if strs.len() >= 4 => {
+                    let item_keys = first_child(&rule, SyntaxKind::LIST_EXPR)
+                        .map(|l| self.lower_string_list(&l))
+                        .unwrap_or_default();
+                    future_commitments.push(FutureCommitment::CrossEffectCoupled {
+                        lhs_effect: EffectId(strs[0].clone()),
+                        lhs_state: strs[1].clone(),
+                        rhs_effect: EffectId(strs[2].clone()),
+                        rhs_state: strs[3].clone(),
+                        item_keys,
+                    });
+                }
                 _ => self.err_node(&rule, "malformed frozen_vow rule"),
             }
         }

@@ -283,6 +283,8 @@ fn keyword_kind(text: &str) -> SyntaxKind {
         "cancel_any" => SyntaxKind::KW_CANCEL_ANY,
         "cancel_specific" => SyntaxKind::KW_CANCEL_SPECIFIC,
         "aggregate_only" => SyntaxKind::KW_AGGREGATE_ONLY,
+        "state_machine" => SyntaxKind::KW_STATE_MACHINE,
+        "coupled_invariant" => SyntaxKind::KW_COUPLED_INVARIANT,
         "let" => SyntaxKind::KW_LET,
         "try" => SyntaxKind::KW_TRY,
         "if" => SyntaxKind::KW_IF,

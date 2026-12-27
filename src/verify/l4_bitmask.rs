@@ -277,6 +277,10 @@ pub(super) fn check_l4_epistemic(
                     };
                 }
             }
+            FutureCommitment::MultiStateLifecycle { .. }
+            | FutureCommitment::CrossEffectCoupled { .. } => {
+                // Handled by `l4_multivalue::verify_multivalued_from_vow`
+            }
         }
     }
 
@@ -604,7 +608,9 @@ fn relevant_commitment_indices(
                     }
                 }
             }
-            FutureCommitment::AggregateOnly { .. } => {}
+            FutureCommitment::AggregateOnly { .. }
+            | FutureCommitment::MultiStateLifecycle { .. }
+            | FutureCommitment::CrossEffectCoupled { .. } => {}
         }
     }
     set.into_iter().collect()

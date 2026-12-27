@@ -221,7 +221,8 @@ fn audit_p0_02_03_l4_sound_boundaries_never_false_upgrade() {
         .create_instance_for_program("inst-l4b", &old_21, 0)
         .expect("inst");
 
-    // 1. epistemic_ctx = None with frozen future_commitments => PIN (NEVER bypass L4!)
+    // 1. epistemic_ctx = None with frozen future_commitments => NEVER bypass L4 to Upgrade!
+    //    With M7 zero-flag auto-derivation, Mneme derives the domain from the vow and REJECTS (or PINs if incomplete).
     let rep_none = verify_takeover(
         &old_21,
         &new_21,
@@ -230,7 +231,15 @@ fn audit_p0_02_03_l4_sound_boundaries_never_false_upgrade() {
         "inst-l4b",
         None,
     );
-    assert!(matches!(rep_none.decision, RolloutDecision::Pin { .. }));
+    assert!(
+        matches!(
+            rep_none.decision,
+            RolloutDecision::Reject { .. } | RolloutDecision::Pin { .. }
+        ),
+        "epistemic_ctx=None must block unsafe upgrade (Reject or Pin), got: {:?}",
+        rep_none.decision
+    );
+    assert!(rep_none.takeover_ticket.is_none());
 
     // 2. n = 257 > MAX_SYMBOLIC_ITEMS (256) => PIN (NEVER empty-set UPGRADE!)
     let items257: Vec<String> = (1..=257).map(|i| format!("i{i}")).collect();
@@ -1003,7 +1012,7 @@ fn audit2_p0_01_ticket_unforgeable_and_chained_upgrade_preserves_cumulative_vow(
     ));
 
     // Attempt v2 -> v3 WITHOUT passing epistemic_ctx: because v1's cumulative vow persisted in SQLite,
-    // L4 MUST NOT be bypassed (must PIN, not UPGRADE)!
+    // L4 MUST NOT be bypassed (with M7 auto-derivation, catches exact L4 Reject without even needing CLI flags!).
     let r23_no_ctx = verify_takeover(
         &v2,
         &v3_drop_query,
@@ -1013,7 +1022,10 @@ fn audit2_p0_01_ticket_unforgeable_and_chained_upgrade_preserves_cumulative_vow(
         None,
     );
     assert!(
-        matches!(r23_no_ctx.decision, RolloutDecision::Pin { .. }),
+        matches!(
+            r23_no_ctx.decision,
+            RolloutDecision::Reject { .. } | RolloutDecision::Pin { .. }
+        ),
         "cumulative vow from v1 must block v2->v3 bypass: {r23_no_ctx:?}"
     );
     assert!(r23_no_ctx.takeover_ticket.is_none());
