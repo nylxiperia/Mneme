@@ -1,8 +1,33 @@
+# Rust
 /target/
+**/*.rs.bk
+*.pdb
+
+# SQLite
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# Lean 4
 /formal/lean/.lake/
 /formal/lean/.beam/
+
+# Python
+.venv/
 **/__pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Editor, OS, env & local scratch
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+scratch/

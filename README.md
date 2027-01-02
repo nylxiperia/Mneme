@@ -1,5 +1,10 @@
 # Mneme
 
+[![CI](https://github.com/nylxiperia/Mneme/actions/workflows/ci.yml/badge.svg)](https://github.com/nylxiperia/Mneme/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/Rust-2024-orange.svg)](Cargo.toml)
+[![Lean 4](https://img.shields.io/badge/Lean-v4.37.1-informational.svg)](formal/lean/MnemeVerify.lean)
+
 **40-Line Recoverability Contracts · CI Auditor & High-Risk Gatekeeper · Pure Epistemic Microkernel · Lean 4 Certified Spec & Reference Verifier**
 
 > **Core Question**: *Before you deprecate an API, drop IAM privileges, run a DB cutover script, or let an autonomous Agent take an irreversible step — can you mathematically prove that guaranteed bounded recovery still survives, and compute the smallest piece of evidence or authority that must be kept?*
@@ -30,6 +35,9 @@ cargo run --bin mneme -- retire contracts/iam-agent-handoff.toml --minimize-tran
 
 # 4. Offline PySAT RC2 Logic Benders + Z3 audit over 2^20 catalog subsets
 python tools/synth/benders_handoff.py --mneme-bin target/debug/mneme --contract contracts/large-retire-20cap.toml --z3-audit-n1
+
+# 5. Machine-check the Lean 4 formal proofs (requires Lean v4.37.1)
+(cd formal/lean && lake build && lake env leanchecker -v MnemeVerify)
 ```
 
 ## Historical Archives
@@ -38,3 +46,12 @@ Earlier experimental phases are preserved intact in Git history:
 - `archive/m1-m8-mn-prototype` — M1–M8 `.mn` surface language prototype
 - `archive/gate0-falsification` — Gate-0 falsification benchmark
 - commit `fd43ea1` — M9a SQLite WAL orchestration ledger baseline (`crates/mneme-ledger`)
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
